@@ -112,3 +112,16 @@ tests/test_train_alignment.py
 !datasets/*/
 !datasets/**/*.json
 !datasets/README.md
+
+*.png
+*.bvh
+*.npy
+*.mtl
+*.npz
+*.obj
+outputs/*
+*.zip
+*.amc
+*.asf
+*.c3d
+*.json

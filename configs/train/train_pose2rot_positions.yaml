@@ -84,3 +84,4 @@ data:
   drop_bad_frames: true
   rig_bvh: zoo/characters_face_zplus/avatar/rest.bvh
   rig_map: mixamo
+  spine_target: curved   # spine joints 31-33 (data/positions_json.py SPINE_IDS): straight input, loss on a curved spine; straight = no change

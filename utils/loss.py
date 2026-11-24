@@ -311,12 +311,14 @@ def compute_rot_loss(model_out, batch, weight_cfg, rot_criterion, vel_criterion,
     return total_loss, loss_dict
 
 def fk_positions_cm(pred_rot6d, batch):
-    """FK of predicted rotations and the input positions, root-relative, in cm. Needs batch["pos_scale"]
+    """FK of predicted rotations and the target positions, root-relative, in cm. Needs batch["pos_scale"]
     (meters per unit of batch["position"], data/positions_dataset.py). FK on offset_a is in units of
-    1 / global_scale meters (data/positions_json.build_sample)."""
+    1 / global_scale meters (data/positions_json.build_sample). Target: batch["target_position"] when
+    there is one (the input with a curved spine, data.spine_target), else the input positions."""
     gs = batch["global_scale"].view(-1, 1, 1, 1)
     pred_pos = rot6d_to_fk_positions(pred_rot6d, batch["offset_a"], batch["parent_a"], batch["global_scale"]) * gs * 100
-    target_pos = batch["position"] * batch["pos_scale"].view(-1, 1, 1, 1) * 100
+    target = batch["target_position"] if "target_position" in batch else batch["position"]
+    target_pos = target * batch["pos_scale"].view(-1, 1, 1, 1) * 100
     return pred_pos, target_pos
 
 

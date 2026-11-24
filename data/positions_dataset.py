@@ -7,6 +7,8 @@
 # no ground-truth rotations, so rot6d_a is a placeholder and only position losses can be used.
 # Train: random windows, reference frame anywhere in the clip (as the zoo loader), random yaw.
 # Test: fixed windows, reference = first frame of the clip (as inference).
+# target_position: what the loss compares the FK with (data.spine_target = "curved": the positions
+# with a curved spine, positions_json.track_clips; else the positions), cut and turned with them.
 # Split: the last data.test_fraction of each track's time span is the test set.
 import glob
 import os
@@ -106,16 +108,18 @@ class PositionsWindowDataset(Dataset):
         else:
             r = 0
         pos = base["position"][s:s + W]
+        target = base.get("target_position", base["position"])[s:s + W]
         ref_pos = base["position"][r]
         if self.augment_yaw:   # root-relative positions, y-up: any rotation about y is a valid motion
             R = _yaw(random.uniform(-np.pi, np.pi))
-            pos, ref_pos = pos @ R.T, ref_pos @ R.T
+            pos, target, ref_pos = pos @ R.T, target @ R.T, ref_pos @ R.T
         ref_rot = solve_frame_rotations(clip["offsets"], clip["parents"], ref_pos, clip["fold"])
         J = base["J"]
         return {
             **base,
             "rel": f"{base['rel']}@{s}", "F": W, "W": W,
             "position": np.ascontiguousarray(pos, dtype=np.float32), "ref_position": ref_pos.astype(np.float32),
+            "target_position": np.ascontiguousarray(target, dtype=np.float32),
             "memory_pose": ref_pos[None].astype(np.float32), "memory_rot6d": ref_rot[None],
             "rot6d_a": np.broadcast_to(ref_rot, (W, J, 6)).copy(),   # placeholder, NOT ground truth
             "ref_rot6d_a": ref_rot,
@@ -127,4 +131,9 @@ class PositionsWindowDataset(Dataset):
 def collate_positions(batch):
     out = collate_anyspecies_padded(batch)
     out["pos_scale"] = torch.tensor([b["pos_scale"] for b in batch], dtype=torch.float32)
+    # the loss's target, padded like the positions (joint axis)
+    target = np.zeros(tuple(out["position"].shape), dtype=np.float32)
+    for i, b in enumerate(batch):
+        target[i, :, :b["J"]] = b["target_position"]
+    out["target_position"] = torch.from_numpy(target)
     return out

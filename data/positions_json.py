@@ -32,7 +32,9 @@ from preprocess.build_species_info import auto_clean, create_topology_edge_relat
 # (json joint id, joint name, parent json id, T-pose direction of the bone from the parent),
 # OpenPose BODY_25 ids + "35" (head center). Directions are Y-up, facing +Z, left = +X; body
 # bones from a standard humanoid T-pose (Mixamo), face points from their mean position around
-# the head center in tracking data. Order is depth-first (parents before children). Missing
+# the head center in tracking data, except the ears: straight out to the sides, since the head
+# center is built as their midpoint (DERIVED_JOINTS; the tracked face has them there too, the
+# measured head center doesn't). Order is depth-first (parents before children). Missing
 # joints are dropped and their children re-attached to the nearest kept ancestor.
 # Optional 5th field on a hinge joint (elbow, knee): the direction its child bone folds toward
 # in the T-pose frame (forearm forward, shin backward). The reference frame's twist of the
@@ -42,13 +44,17 @@ from preprocess.build_species_info import auto_clean, create_topology_edge_relat
 # 54° apart), 25/27 on the thumb side (in front of 26/28 when the arm hangs), in the plane of
 # the forearm. With two children the hand's full rotation, twist included, is observable.
 # Directions: hand axis = forearm (neutral wrist), palm down, thumb side forward.
+# 31-33 (spine bones, the avatar's ids): not tracked, computed from the hips and the neck (SPINE_IDS,
+# track_clips; datalab-skeleton's data.spine = "pre"). Dropped with joint_ids that lacks them (the
+# neck then hangs from the hips, as before).
 BODY25_LAYOUT = [
     ("8", "Hips", None, None),
     ("9", "RightUpLeg", "8", (-0.97, -0.15, 0.2)), ("10", "RightLeg", "9", (0, -1, 0), (0, 0, -1)),
     ("11", "RightFoot", "10", (0, -1, -0.1)), ("22", "RightToeBase", "11", (-0.2, -0.35, 0.9)),
     ("12", "LeftUpLeg", "8", (0.97, -0.15, 0.2)), ("13", "LeftLeg", "12", (0, -1, 0), (0, 0, -1)),
     ("14", "LeftFoot", "13", (0, -1, -0.1)), ("19", "LeftToeBase", "14", (0.2, -0.35, 0.9)),
-    ("1", "Neck", "8", (0, 1, -0.05)),
+    ("31", "Spine", "8", (0, 0.99, 0.12)), ("32", "Spine1", "31", (0, 1, 0.01)), ("33", "Spine2", "32", (0, 0.99, 0.16)),
+    ("1", "Neck", "33", (0, 1, -0.05)),
     ("2", "RightArm", "1", (-0.91, -0.38, -0.15)), ("3", "RightForeArm", "2", (-1, 0, 0), (0, 0, 1)), ("4", "RightHand", "3", (-1, 0, 0)),
     ("27", "RightHandIndex1", "4", (-0.82, 0, 0.57)), ("28", "RightHandPinky1", "4", (-0.95, 0, -0.33)),
     ("5", "LeftArm", "1", (0.91, -0.38, -0.15)), ("6", "LeftForeArm", "5", (1, 0, 0), (0, 0, 1)), ("7", "LeftHand", "6", (1, 0, 0)),
@@ -56,7 +62,7 @@ BODY25_LAYOUT = [
     ("35", "Head", "1", (0, 0.98, 0.2)),
     ("0", "Nose", "35", (0, -0.14, 0.99)),
     ("15", "RightEye", "35", (-0.49, 0.12, 0.86)), ("16", "LeftEye", "35", (0.49, 0.12, 0.86)),
-    ("17", "RightEar", "35", (-0.92, -0.36, 0.11)), ("18", "LeftEar", "35", (0.92, -0.36, 0.11)),
+    ("17", "RightEar", "35", (-1, 0, 0)), ("18", "LeftEar", "35", (1, 0, 0)),
 ]
 LAYOUTS = {"body25": BODY25_LAYOUT}
 
@@ -64,6 +70,30 @@ LAYOUTS = {"body25": BODY25_LAYOUT}
 # Head center = ear midpoint (tennis has no 35; on the soccer clip, where both exist: 2.9 cm
 # mean error). Without it the face points hang off the neck with head-center directions.
 DERIVED_JOINTS = {"35": ("17", "18")}
+
+# Spine joints, never tracked (datalab-skeleton's data.spine = "pre", its pre-GPU process
+# processes/p_pose2rot_pre/spine.py computes the same input at inference):
+#   - input: on the straight mid hip (8) -> neck (1) line, at the shares of the rig's rest bone
+#     lengths Hips -> Spine -> Spine1 -> Spine2 -> Neck (positions only);
+#   - target (data.spine_target = "curved", the loss only: track_clips "targets", build_sample
+#     "target_position"): the rig's rest spine turned to the hips' facing (right -> left hips) and
+#     bent bone by bone with SPINE_LEAN (forward lean of each bone from the observed hips -> neck
+#     lean), then rotated and scaled about the mid hip so that it ends on the observed neck. The
+#     model sees a straight back and learns to output a curved one. "straight" (default): the
+#     target is the input.
+# The rig's rest offsets are the layout's directions on the rig (_layout_on_rig: data.rig_bvh needed).
+SPINE_IDS = ("31", "32", "33")
+SPINE_SOURCES = ("8", "1")            # mid hip, neck
+SPINE_FACING = ("9", "12")            # right / left hip (curved target)
+# Forward lean (deg, from the rest pose) of the pelvis and of each spine bone vs the observed
+# hips -> neck lean "torso" (deg, in the hips' facing plane), piecewise linear; rows: pelvis,
+# Spine, Spine1, Spine2. Lumbopelvic rhythm from the literature, as datalab-skeleton's
+# processes/p_pose2rot_output/spine.py SPINE_LEAN["pose2rot"] (its sources there).
+SPINE_LEAN = {"torso": [-30, 0, 15, 30, 45, 60, 90],
+              "lean": [[-15.1, 0.0, 6.3, 15.1, 25.3, 36.2, 54.3],
+                       [-24.8, 0.0, 12.1, 24.8, 37.9, 51.1, 76.5],
+                       [-34.6, 0.0, 18.0, 34.6, 50.4, 65.9, 98.7],
+                       [-41.7, 0.0, 21.7, 41.7, 60.7, 79.4, 119.0]]}
 
 # Joint ids each sport's tracking provides (data.joint_ids: <sport> keeps only these). Older
 # exports can carry more (the soccer skeletons_soccer.json also has 15, 16, 35); models fine-tuned on
@@ -81,7 +111,8 @@ MIXAMO_MAP = {
     "8": ("Hips", "Hips"),
     "9": ("RightUpLeg", "RightUpLeg"), "10": ("RightLeg", "RightLeg"), "11": ("RightFoot", "RightFoot"), "22": (None, "RightToe_End"),
     "12": ("LeftUpLeg", "LeftUpLeg"), "13": ("LeftLeg", "LeftLeg"), "14": ("LeftFoot", "LeftFoot"), "19": (None, "LeftToe_End"),
-    "1": ("Spine2", "Neck"),
+    "31": ("Spine", "Spine"), "32": ("Spine1", "Spine1"), "33": ("Spine2", "Spine2"),
+    "1": (None, "Neck"),   # the spine joints own Spine2 now; the avatar's neck stays at rest on it
     "2": ("RightArm", "RightArm"), "3": ("RightForeArm", "RightForeArm"), "4": ("RightHand", "RightHand"),
     "5": ("LeftArm", "LeftArm"), "6": ("LeftForeArm", "LeftForeArm"), "7": ("LeftHand", "LeftHand"),
     "35": ("Head", None),
@@ -101,6 +132,70 @@ def _to_y_up(p, up_axis):
     if up_axis == "z":   # (x, y, z) z-up -> (x, z, -y) y-up, a proper rotation
         return np.stack([p[..., 0], p[..., 2], -p[..., 1]], axis=-1)
     raise ValueError(f"up_axis must be 'y' or 'z', got {up_axis}")
+
+
+def _from_y_up(p, up_axis):
+    """Inverse of _to_y_up."""
+    if up_axis == "y":
+        return p
+    if up_axis == "z":
+        return np.stack([p[..., 0], -p[..., 2], p[..., 1]], axis=-1)
+    raise ValueError(f"up_axis must be 'y' or 'z', got {up_axis}")
+
+
+def _axis_angles(axis, a):
+    """Rotations by angles a [N] (rad) about unit axes [N,3] -> [N,3,3]."""
+    K = np.zeros(axis.shape[:-1] + (3, 3))
+    K[..., 0, 1], K[..., 0, 2], K[..., 1, 2] = -axis[..., 2], axis[..., 1], -axis[..., 0]
+    K = K - np.swapaxes(K, -1, -2)
+    return np.eye(3) + np.sin(a)[..., None, None] * K + (1 - np.cos(a))[..., None, None] * K @ K
+
+
+def _swings(a, b):
+    """Smallest rotations taking directions a [N,3] to b [N,3] -> [N,3,3]."""
+    a = a / np.linalg.norm(a, axis=-1, keepdims=True)
+    b = b / np.linalg.norm(b, axis=-1, keepdims=True)
+    v, c = np.cross(a, b), np.sum(a * b, -1)
+    K = np.zeros(v.shape[:-1] + (3, 3))
+    K[..., 0, 1], K[..., 0, 2], K[..., 1, 2] = -v[..., 2], v[..., 1], -v[..., 0]
+    K = K - np.swapaxes(K, -1, -2)
+    return np.eye(3) + K + K @ K / np.maximum(1.0 + c, 1e-9)[..., None, None]
+
+
+def _spine_rest(layout):
+    """[4,3] the rig's rest offsets mid hip -> Spine -> Spine1 -> Spine2 -> neck (y-up): the
+    layout's directions of 31, 32, 33 and 1 after _layout_on_rig."""
+    d = {jid: d for jid, _, _, d, _ in layout}
+    return np.array([d[jid] for jid in (*SPINE_IDS, "1")], dtype=np.float64)
+
+
+def spine_straight(hips, neck, rest):
+    """Input spine joints [3][N,3] (y-up): on the mid hip -> neck line at the rest bone shares."""
+    lengths = np.linalg.norm(rest, axis=-1)
+    shares = np.cumsum(lengths)[:-1] / lengths.sum()
+    return [hips + share * (neck - hips) for share in shares]
+
+
+def spine_curved(hips, neck, right_hip, left_hip, rest):
+    """Target spine joints [3][N,3] (y-up): the rest chain on the hips' facing, bent by SPINE_LEAN,
+    fitted onto the neck (smallest rotation + uniform scale about the mid hip)."""
+    up = np.array([0.0, 1.0, 0.0])
+    side = left_hip - right_hip                      # the hips' left, horizontal
+    side[:, 1] = 0
+    norm = np.linalg.norm(side, axis=-1, keepdims=True)
+    side = np.where(norm > 1e-6, side / np.maximum(norm, 1e-12), [1.0, 0.0, 0.0])
+    forward = np.cross(side, up)                     # rest: left +X, up +Y, forward +Z
+    facing = np.stack([side, np.broadcast_to(up, side.shape), forward], axis=-1)   # rest frame -> facing
+    torso = neck - hips
+    torso_lean = np.degrees(np.arctan2(np.sum(torso * forward, -1), torso[:, 1]))
+    point, chain = hips, []
+    for offset, row in zip(rest, SPINE_LEAN["lean"]):   # about the left axis: up tilts forward
+        lean = _axis_angles(side, np.radians(np.interp(torso_lean, SPINE_LEAN["torso"], row)))
+        point = point + np.einsum("nij,j->ni", lean @ facing, offset)
+        chain.append(point)
+    end = chain[-1] - hips
+    fit = _swings(end, torso) * (np.linalg.norm(torso, axis=-1) / np.linalg.norm(end, axis=-1))[:, None, None]
+    return [hips + np.einsum("nij,nj->ni", fit, p - hips) for p in chain[:-1]]
 
 
 def _yaw_to_face_z(P, names, frame):
@@ -139,13 +234,38 @@ def load_rig(cfg):
             "idx": idx, "map": m}
 
 
+def _swing(a, b):
+    """Smallest rotation taking direction a to direction b, [3] -> [3,3]."""
+    a = np.asarray(a, dtype=np.float64) / np.linalg.norm(a)
+    b = np.asarray(b, dtype=np.float64) / np.linalg.norm(b)
+    v, c = np.cross(a, b), float(a @ b)
+    K = np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
+    return np.eye(3) + K + K @ K / max(1.0 + c, 1e-9)
+
+
 def _layout_on_rig(layout, rig):
-    """Rest directions taken from the rig wherever both ends of the bone are rig joints."""
+    """Rest directions taken from the rig wherever both ends of the bone are rig joints; the
+    others (hand points, head center, face points: no rig joint) keep their layout direction
+    turned like their parent bone was (layout -> rig), so e.g. the hand points follow the rig's
+    hand. As datalab-skeleton's src/pose2rot/rig.py, RigRest.rest_dirs_on_rig, whose inference
+    gives the model these directions."""
     pos = {jid: rig["map"].get(jid, (None, None))[1] for jid, *_ in layout}
+    turn = {}   # json id -> rotation of its bone, layout -> rig (parents before children)
     out = []
     for jid, name, par, d, f in layout:
-        if par is not None and pos[jid] and pos.get(par):
-            d = tuple(rig["rest"][rig["idx"][pos[jid]]] - rig["rest"][rig["idx"][pos[par]]])
+        if par is None:
+            turn[jid] = np.eye(3)
+        elif pos[jid] and pos.get(par):
+            rig_d = rig["rest"][rig["idx"][pos[jid]]] - rig["rest"][rig["idx"][pos[par]]]
+            # the neck's layout direction is the hips -> neck one: with the spine joints between
+            # them, its turn (carried by the head center and the face) stays the hips -> neck line's,
+            # as without them (datalab-skeleton's src/pose2rot/rest.py, data.spine = "pre")
+            to = rig["rest"][rig["idx"][pos[jid]]] - rig["rest"][rig["idx"][pos["8"]]] if jid == "1" and par in SPINE_IDS else rig_d
+            turn[jid] = _swing(d, to)
+            d = tuple(rig_d)
+        else:
+            turn[jid] = turn[par]
+            d = tuple(turn[par] @ np.asarray(d, dtype=np.float64))
         out.append((jid, name, par, d, f))
     return out
 
@@ -312,6 +432,36 @@ def track_clips(ts, ids, P, cfg, layout, tag=""):
     if derived:
         logger.info(f"[json] joints built from others where missing: {sorted(derived)}")
 
+    # spine joints (SPINE_IDS): the straight input in P; with data.spine_target = "curved" the curved
+    # ones in T, the loss's target (the input elsewhere; the straight ones where the hips are missing)
+    T = None
+    layout_ids = {jid for jid, *_ in layout}
+    if set(SPINE_IDS) <= layout_ids and all(jid in col for jid in SPINE_SOURCES):
+        if not cfg.get("rig_bvh"):
+            raise RuntimeError("spine joints in the layout: data.rig_bvh is needed (their rest offsets)")
+        up_axis = cfg.get("up_axis", "z")
+        y_up = lambda jid: _to_y_up(P[:, col[jid]], up_axis)
+        rest = _spine_rest(layout)
+        straight = spine_straight(y_up("8"), y_up("1"), rest)
+        for jid in SPINE_IDS:
+            if jid not in col:
+                col[jid] = len(ids)
+                ids = ids + [jid]
+                P = np.concatenate([P, np.full_like(P[:, :1], np.nan)], axis=1)
+        for jid, points in zip(SPINE_IDS, straight):
+            P[:, col[jid]] = _from_y_up(points, up_axis)
+        spine_target = cfg.get("spine_target", "straight")
+        if spine_target == "curved" and all(jid in col for jid in SPINE_FACING):
+            T = P.copy()
+            curved = spine_curved(y_up("8"), y_up("1"), y_up("9"), y_up("12"), rest)
+            for jid, points in zip(SPINE_IDS, curved):
+                points = _from_y_up(points, up_axis)
+                ok = np.isfinite(points).all(-1)
+                T[ok, col[jid]] = points[ok]
+        elif spine_target not in ("straight", "curved"):
+            raise ValueError(f"data.spine_target must be 'straight' or 'curved', got {spine_target!r}")
+        logger.info(f"[json] spine joints {list(SPINE_IDS)} on the hips -> neck line, target {spine_target}")
+
     # keep layout joints present in every frame; re-parent across dropped joints
     present = {jid for jid in ids if np.isfinite(P[:, col[jid]]).all()}
     joint_ids = cfg.get("joint_ids")   # sport name or list of ids: other joints are dropped like missing ones
@@ -337,6 +487,8 @@ def track_clips(ts, ids, P, cfg, layout, tag=""):
     fold = [by_id[j][3] for j in kept]
 
     P = _to_y_up(P[:, [col[k] for k in kept]], cfg.get("up_axis", "z"))
+    if T is not None:
+        T = _to_y_up(T[:, [col[k] for k in kept]], cfg.get("up_axis", "z"))
 
     dt = float(np.median(np.diff(ts))) if len(ts) > 1 else 40.0
     runs = _split_runs(ts, max_gap=1.5 * dt)
@@ -360,6 +512,7 @@ def track_clips(ts, ids, P, cfg, layout, tag=""):
             "fold": fold,
             #"positions": clip_P,
             "positions": P[run],
+            "targets": None if T is None else T[run],   # the loss's target positions (curved spine), None: the positions
             "frametime": stride * dt / 1000.0,
         })
     logger.info(f"[json] {len(clips)} continuous clip(s) of >= {cfg.get('min_frames', 16)} frames, "
@@ -405,6 +558,9 @@ def build_sample(clip, cfg, t5_embed):
     gscale = M / E
     position = (pos_rel / M).astype(np.float32)
     offset_a = (offsets / M * E).astype(np.float32)
+    # the loss's target (curved spine): normalized like the positions, same root (the mid hip)
+    target = clip.get("targets")
+    target_position = position if target is None else ((target - P[:, :1]) / M).astype(np.float32)
 
     edge_rel, topo_rel = create_topology_edge_relations(parents, max_path_len=5)
     static_rot = np.zeros(J, dtype=np.bool_)
@@ -423,7 +579,7 @@ def build_sample(clip, cfg, t5_embed):
     return {
         "rel": clip["rel"], "species": cfg.get("species", "json"),
         "F": T, "J": J, "W": T, "global_scale": np.float32(gscale),
-        "position": position, "ref_position": ref_pos,
+        "position": position, "ref_position": ref_pos, "target_position": target_position,
         "graph_hop": topo_rel.astype(np.int64), "graph_edge": edge_rel.astype(np.int64),
         "joint_t5embed": t5_embed([auto_clean(n) for n in names]).astype(np.float32),
         "static_rot_joint_mask": static_rot, "static_pos_joint_mask": static_pos,

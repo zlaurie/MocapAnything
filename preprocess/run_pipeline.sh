@@ -29,6 +29,7 @@
 #   bash preprocess/run_pipeline.sh                              # run everything
 #   STAGES="rotate_meshes,normalize,preprocess_data" bash preprocess/run_pipeline.sh
 #   DATA_ROOT=Truebone_Z-OO ZOO_ROOT=zoo BLENDER=/path/to/blender bash preprocess/run_pipeline.sh
+#   DATA_ROOT=path/to/MyRig bash preprocess/run_pipeline.sh       # one character: folder holding its FBX files
 #
 #   # Mesh-free path (no anim_meshes available) — this is the path a custom rig takes:
 #   STAGES="move_fbx,fix_fbx,extract_char,align_faces,rotate_bvh,extract_pose,species_info,scale_cache,render_videos,extract_frames,preprocess_image_only" \
@@ -59,6 +60,21 @@ header() {
     echo "[$1] $2"
     echo "============================================================"
 }
+
+# Single-character folder: DATA_ROOT may point straight at one character's FBX files
+# (e.g. DATA_ROOT=examples/custom_rig/avatar). The folder name is the character name.
+# It is copied to $ZOO_ROOT/_input/<name>/ so the stages see the usual <root>/<character>/
+# layout and move_fbx never touches your folder or its neighbours.
+if [[ -d "$DATA_ROOT" ]] && [[ -n "$(find -L "$DATA_ROOT" -mindepth 1 -maxdepth 1 -iname '*.fbx' -print -quit)" ]]; then
+    CHAR_NAME="$(basename "$(cd "$DATA_ROOT" && pwd)")"
+    STAGE_ROOT="$ZOO_ROOT/_input"
+    echo "[INFO] $DATA_ROOT holds FBX files directly: treating it as one character '$CHAR_NAME'"
+    echo "       (copied to $STAGE_ROOT/$CHAR_NAME/)"
+    rm -rf "$STAGE_ROOT"
+    mkdir -p "$STAGE_ROOT/$CHAR_NAME"
+    cp -r "$DATA_ROOT"/. "$STAGE_ROOT/$CHAR_NAME/"
+    DATA_ROOT="$STAGE_ROOT"
+fi
 
 FBX_ROOT="${FBX_ROOT:-$DATA_ROOT}"      # what extract_char reads; fix_fbx redirects it
 

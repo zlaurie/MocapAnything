@@ -310,6 +310,46 @@ def compute_rot_loss(model_out, batch, weight_cfg, rot_criterion, vel_criterion,
     loss_dict["total_loss"] = total_loss
     return total_loss, loss_dict
 
+def fk_positions_cm(pred_rot6d, batch):
+    """FK of predicted rotations and the input positions, root-relative, in cm. Needs batch["pos_scale"]
+    (meters per unit of batch["position"], data/positions_dataset.py). FK on offset_a is in units of
+    1 / global_scale meters (data/positions_json.build_sample)."""
+    gs = batch["global_scale"].view(-1, 1, 1, 1)
+    pred_pos = rot6d_to_fk_positions(pred_rot6d, batch["offset_a"], batch["parent_a"], batch["global_scale"]) * gs * 100
+    target_pos = batch["position"] * batch["pos_scale"].view(-1, 1, 1, 1) * 100
+    return pred_pos, target_pos
+
+
+def compute_position_loss(model_out, batch, weight_cfg, pos_criterion):
+    """Position-only supervision (no ground-truth rotations): FK of the predicted rotations vs the input
+    positions, in cm, plus their velocities; optional smoothness of the predicted rotations (rot_acc_wt:
+    second difference of rot6d towards 0, nothing else constrains twist)."""
+    joint_mask = batch["joint_mask"].bool()
+    pos_mask = joint_mask & (~batch["static_pos_joint_mask"].bool())
+    rot_mask = joint_mask & (~batch["static_rot_joint_mask"].bool())
+    pred_rot6d = model_out["pred_rot6d"]
+    pred_pos, target_pos = fk_positions_cm(pred_rot6d, batch)
+
+    loss_dict = {}
+    loss_pos = masked_loss(pred_pos, target_pos, pos_mask, pos_criterion)
+    loss_dict["loss_pos"] = loss_pos
+    total_loss = weight_cfg.get("pos_wt", 1.0) * loss_pos
+
+    if weight_cfg.get("pos_vel_wt", 0.0) > 0:
+        loss_pos_vel = pos_vel_loss(pred_pos, target_pos, pos_mask, pos_criterion)
+        loss_dict["loss_pos_vel"] = loss_pos_vel
+        total_loss = total_loss + weight_cfg["pos_vel_wt"] * loss_pos_vel
+
+    if weight_cfg.get("rot_acc_wt", 0.0) > 0 and pred_rot6d.size(1) >= 3:
+        acc = pred_rot6d[:, 2:] - 2 * pred_rot6d[:, 1:-1] + pred_rot6d[:, :-2]
+        loss_rot_acc = masked_loss(acc, torch.zeros_like(acc), rot_mask, nn.L1Loss(reduction='none'))
+        loss_dict["loss_rot_acc"] = loss_rot_acc
+        total_loss = total_loss + weight_cfg["rot_acc_wt"] * loss_rot_acc
+
+    loss_dict["total_loss"] = total_loss
+    return total_loss, loss_dict
+
+
 def compute_joint_total_loss(
     model_out: Dict[str, Any],
     batch: Dict[str, Any],

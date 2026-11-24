@@ -23,6 +23,18 @@ rotations = [
 ]
 save_names = ['y0', 'y15', 'y30', 'y45', 'y60', 'y75', 'y90', 'y135', 'y180', 'y225', 'y270', 'y315']
 
+# BVH_ANGLES="0,90,180,270" keeps only those yaws (default: all 12 above). build_species_info
+# measures static joints on y0/y90/y180/y270, so keep those four. Views of a motion that are not
+# in the list are removed from bvh/ and bvh_pose/, so leftovers from earlier runs are not reused.
+_angles_env = os.environ.get('BVH_ANGLES', '').strip()
+if _angles_env:
+    _keep = [int(a) for a in _angles_env.split(',') if a.strip()]
+    rotations = [[0, a, 0] for a in _keep]
+    save_names = [f'y{a}' for a in _keep]
+    missing = {'y0', 'y90', 'y180', 'y270'} - set(save_names)
+    if missing:
+        print(f'[rotate_bvh][WARN] BVH_ANGLES lacks {sorted(missing)}; build_species_info needs y0/y90/y180/y270')
+
 ZOO_ROOT = os.environ.get('ZOO_ROOT', 'zoo')
 
 # Prefer the +Z-aligned motions produced by align_character_face_zplus.py — that is
@@ -78,6 +90,15 @@ def generate_tasks():
             safe_name = name.replace(' ', '_')
             out_folder = os.path.join(output_directory, safe_name)
             os.makedirs(out_folder, exist_ok=True)
+            if _angles_env:
+                pose_folder = os.path.join(ZOO_ROOT, 'bvh_pose', safe_name)
+                for folder, ext in ((out_folder, '.bvh'), (pose_folder, '.npz')):
+                    if not os.path.isdir(folder):
+                        continue
+                    for f in os.listdir(folder):
+                        if f.startswith('y') and f.endswith(ext) and f[:-len(ext)] not in save_names:
+                            os.remove(os.path.join(folder, f))
+                            print(f'[rotate_bvh] removed view not in BVH_ANGLES: {os.path.join(folder, f)}')
             for rotation, save_name in zip(rotations, save_names):
                 save_path = os.path.join(out_folder, f"{save_name}.bvh")
                 tasks.append((base_bvh_path, rotation, save_path))
@@ -98,4 +119,4 @@ def main(num_workers=32):
     print("==> All BVH rotations completed.")
 
 if __name__ == "__main__":
-    main(num_workers=32)
+    main(num_workers=int(os.environ.get('BVH_WORKERS', 32)))

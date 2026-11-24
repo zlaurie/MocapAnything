@@ -1,0 +1,50 @@
+# python -m inference.pose2rot_fulljson
+# Test run of pose2rot on the full tracking export: every gap-free run of the track (bad frames
+# dropped), pred.bvh + pred_rig.bvh (avatar) per run, no video, pooled position-error stats
+# (mean, quartiles, ...) written to <save_dir>/metrics.json.
+
+checkpoint: ./checkpoints/pose2rot_pos_data/pose2rot_ckpt_best.pt
+
+model:
+  target: models.v2.pose2rot.model.Pose2RotMemoryRestModel
+  params:   # released recipe (configs/train/train_video2pose2rot_multidata.yaml, p2r_cfg)
+    q_dim: 256
+    rest_layers: 4
+    pose_layers: 4
+    memory_layers: 4
+    decoder_layers: 8
+    num_heads: 8
+    joint_embed_dim: 768
+    temporal_window: 2
+    temporal_dropout: 0.1
+    decoder_cond_mode: add
+    pose_rest_film: true
+    memory_rest_film: true
+    decoder_rest_film: true
+    pose_use_graph: true
+    use_grad_checkpoint: false
+    decoder_use_cross_layers: 6
+    num_memory: -1
+
+data:
+  source: json
+  json_path: examples/positions_json/skeletons_soccer.json
+  species: soccer        # name used for outputs
+  track: null            # track id in the json; null → the track with the most frames
+  layout: body25         # joint ids → names + hierarchy + T-pose directions (data/positions_json.py); or a list of [id, name, parent_id, [dx,dy,dz], [fold]]
+  joint_ids: null        # soccer → keep only the ids of data/positions_json.py SPORT_JOINT_IDS["soccer"] (what a model fine-tuned on datasets/cmu_soccer expects); null → every layout joint in the file
+  up_axis: z             # vertical axis of the json coordinates (z or y)
+  ref_frame: 0           # reference frame: its rotations are solved from its positions (T-pose rig), all others are predicted
+  min_frames: 16         # continuous runs shorter than this are skipped (gaps split the track into runs)
+  static_leaves: true    # joints with no child keep the reference rotation (unobservable from positions)
+  drop_bad_frames: true   # frames with a collapsed / exploded bone (tracker glitches) split runs like gaps
+  rig_bvh: zoo/characters_face_zplus/avatar/rest.bvh   # target rig: rest directions from it, and pred_rig.bvh on it; null → BODY25 rig only
+  rig_map: mixamo        # json joint → rig joint map (data/positions_json.py RIG_MAPS)
+  chunk_size: 128
+  chunk_margin: null
+
+output:
+  save_dir: ./outputs/positions_json_pose2rot_full
+  export_bvh: true
+  export_video: false
+  video_mode: compare    # compare: predicted (blue) over input positions (red); prediction: predicted only

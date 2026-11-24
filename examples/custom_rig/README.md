@@ -9,6 +9,9 @@ The worked example below retargets in-the-wild **eagle** footage onto a **parrot
 rig, so it also shows the cross-species case: the input species does not have to
 match your rig.
 
+> **Mixamo character, Windows, pose2rot only?** See [`MIXAMO_WINDOWS.md`](MIXAMO_WINDOWS.md)
+> for the steps that differ (skipping `fix_fbx`, facing direction, units).
+
 > **No character assets ship with this repo.** The example was built from the
 > Truebones Zoo `Parrot`, whose terms of use forbid redistribution. Bring your own
 > FBX, or obtain Truebones Zoo from its original source.

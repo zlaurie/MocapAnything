@@ -25,7 +25,11 @@ def _npz_shape(npz_path: str, key: str):
         with zipfile.ZipFile(npz_path) as z:
             with z.open(key + ".npy") as f:
                 version = _np_format.read_magic(f)
-                shape, _fortran, _dtype = _np_format._read_array_header(f, version)
+                # public readers: the private _read_array_header was removed in numpy 2.x
+                if version == (1, 0):
+                    shape, _fortran, _dtype = _np_format.read_array_header_1_0(f)
+                else:
+                    shape, _fortran, _dtype = _np_format.read_array_header_2_0(f)
                 return tuple(int(x) for x in shape)
     except Exception:
         return None
@@ -58,8 +62,10 @@ class AnySpeciesPoseDataset(Dataset):
         raw_position: bool = False,               # mobjaverse: 用 position_before(原始,与 rest_pose 同尺度)
         epoch_sample_ratio: Optional[float] = None,  # 每 epoch 只随机采样这一比例的序列(mobjaverse 用 0.25 均衡);None=全用
         ref_enhance: Optional[str] = None,        # None | "cross_seq"(同物种跨序列跨角度,zoo用) | "cross_angle"(同序列跨角度,obj/mob用)
+        use_image: bool = True,                   # False: pose-only (pose2rot) — npz_train_image_only not required, image_embed is a zero placeholder
     ):
         self.ref_enhance = ref_enhance
+        self.use_image = use_image
         # mobjaverse 的 position 在 build 时已 ×scale(0.5×),与 bvh rest_pose(原始)差 ~2× → 骨长不一致;
         # raw_position=True 改用 position_before(原始) + gscale=bbox,使 pos/gscale 与 rest/gscale 同尺度。
         self.pos_field = "position_before" if raw_position else "position"
@@ -101,6 +107,7 @@ class AnySpeciesPoseDataset(Dataset):
         self.memory_pkl_path = memory_pkl_path
         self.species_memory_dict = {}
         if self.memory_pkl_path:
+
             with open(self.memory_pkl_path, "rb") as f:
                 self.species_memory_dict = pickle.load(f)
             if not isinstance(self.species_memory_dict, dict):
@@ -202,6 +209,22 @@ class AnySpeciesPoseDataset(Dataset):
         _angsig = sorted((k, tuple(sorted(v))) for k, v in self.test_angle_map.items())  # 视角选择变了也失效重建
         _tag_src = json.dumps([sorted(self.blocklist_ids), sorted(self.pose_jumps.keys()), self.pos_field, sorted(self.test_seq_set), _angsig])
         _tag = _hashlib.md5(_tag_src.encode()).hexdigest()[:8] if (self.blocklist_ids or self.pose_jumps) else "base"
+        if not self.use_image:
+            # pose-only item list differs (no image files / no image-length cut); key on split content too,
+            # and on the data files themselves (name + mtime + size) so re-exported motions rebuild the
+            # cache instead of reusing stale frame counts
+            _files = []
+            for _d in (self.bvh_dir, self.pose_dir):
+                for _dp, _, _fns in os.walk(_d):
+                    for _fn in _fns:
+                        if _fn.endswith((".bvh", ".npz")):
+                            _st = os.stat(os.path.join(_dp, _fn))
+                            _files.append((os.path.relpath(os.path.join(_dp, _fn), root).replace(os.sep, "/"),
+                                           int(_st.st_mtime), _st.st_size))
+            _tag += "_noimg" + _hashlib.md5((_tag_src + json.dumps(sorted(_files))).encode()).hexdigest()[:8]
+        if self.limit_species_debug:
+            # species filter is applied at build time → must be part of the cache key
+            _tag += "_sp" + _hashlib.md5(",".join(sorted(self.limit_species_debug)).encode()).hexdigest()[:8]
         self.items_cache_path = os.path.join(
             root,
             f"cache/__mesh2pose1002_{self.split_mode}_{self.split_group}_seqlen_{self.window}_{_tag}_items_cache.json"
@@ -336,7 +359,7 @@ class AnySpeciesPoseDataset(Dataset):
 
         for bvh_fpath in tqdm(all_bvh_files, desc="Building dataset meta", ncols=100):
             rel = os.path.relpath(bvh_fpath, self.bvh_dir)
-            stem = os.path.splitext(rel)[0]
+            stem = os.path.splitext(rel)[0].replace(os.sep, "/")   # Windows: relpath uses "\"
             seq_name = stem.split('/')[0]
             angle_str = stem.split('/')[-1]
 
@@ -373,7 +396,9 @@ class AnySpeciesPoseDataset(Dataset):
 
             if not os.path.isfile(pose_p):
                 continue
-            if not os.path.isfile(train_p):
+            if not self.use_image:
+                train_p = None
+            elif not os.path.isfile(train_p):
                 continue
 
             pose_shape = _npz_shape(pose_p, self.pos_field)   # [F, J, 3] header-only
@@ -383,10 +408,13 @@ class AnySpeciesPoseDataset(Dataset):
 
             # image_embed 帧数可能 < pose(video-only 抽特征长度差异);加载时 F=min(pose,img),
             # 这里也按 min 过滤;只读 npy header 取帧数,不加载整块(否则建库巨慢)。
-            F_img = _npz_leading_dim(train_p, "image_embed")
-            if F_img is None:
-                continue
-            F = min(int(F_pose), int(F_img))
+            if self.use_image:
+                F_img = _npz_leading_dim(train_p, "image_embed")
+                if F_img is None:
+                    continue
+                F = min(int(F_pose), int(F_img))
+            else:
+                F = int(F_pose)
 
             # pose_jumps 切分:窗口不跨接缝。无接缝(zoo/obj)时 pieces=[[0,F]],等价原逻辑。
             pieces = [p for p in self._pieces_for(seq_name, int(F)) if p[1] - p[0] >= self.window]
@@ -521,11 +549,10 @@ class AnySpeciesPoseDataset(Dataset):
                 continue
 
             pose_npz = np.load(it["pose"], allow_pickle=False)
-            train_npz = np.load(it["train"], allow_pickle=False)
 
             position = pose_npz[self.pos_field].astype(np.float32)   # [F, J, 3]
             rot6d = pose_npz["rot6d"].astype(np.float32)         # [F, J, 6]
-            image_embed = train_npz["image_embed"].astype(np.float32)
+            image_embed = self._load_image_embed(it["train"], position.shape[0])
 
             F_pose = position.shape[0]
             F_img  = image_embed.shape[0]
@@ -564,7 +591,6 @@ class AnySpeciesPoseDataset(Dataset):
             })
 
             pose_npz.close()
-            train_npz.close()
 
         logger.info(f"preload completed: {len(data_cache)} sequences")
         if skipped:
@@ -573,6 +599,13 @@ class AnySpeciesPoseDataset(Dataset):
                 logger.info(f"  - {name}: {reason}")
 
         return data_cache
+
+    def _load_image_embed(self, train_path: Optional[str], F_pose: int) -> np.ndarray:
+        """image_embed [F, 257, 1024];use_image=False 时返回 [F_pose, 1, 1] 零占位(pose2rot 不读)。"""
+        if not self.use_image:
+            return np.zeros((F_pose, 1, 1), dtype=np.float32)
+        with np.load(train_path, mmap_mode='r' if self.mmap else None, allow_pickle=False) as train_npz:
+            return train_npz["image_embed"].astype(np.float32)
 
     def _load_single_item_from_disk(self, idx: int) -> Dict[str, Any]:
         it = self.items[idx]
@@ -585,11 +618,10 @@ class AnySpeciesPoseDataset(Dataset):
             raise KeyError(f"{species_name} missing in species_static_cache")
 
         pose_npz = np.load(it["pose"], mmap_mode='r' if self.mmap else None, allow_pickle=False)
-        train_npz = np.load(it["train"], mmap_mode='r' if self.mmap else None, allow_pickle=False)
 
         position = pose_npz[self.pos_field].astype(np.float32)
         rot6d = pose_npz["rot6d"].astype(np.float32)
-        image_embed = train_npz["image_embed"].astype(np.float32)
+        image_embed = self._load_image_embed(it["train"], position.shape[0])
 
         F_pose = position.shape[0]
         F_img  = image_embed.shape[0]
@@ -614,7 +646,6 @@ class AnySpeciesPoseDataset(Dataset):
         rest_pose = (rest_pose - rest_pose[:, 0:1, :]) / gscale
 
         pose_npz.close()
-        train_npz.close()
 
         return {
             "rel": rel,
@@ -738,7 +769,7 @@ class AnySpeciesPoseDataset(Dataset):
         # 从池里随机挑一条 (pose,train) npz,再随机取一帧,按本 dataset 同样的归一化(减该帧root/÷scale)。
         # ref 必须是统一的一帧:pose/rot/图片都取同一 _fi(在 pose 与 image 的公共帧范围内),保证严格对齐。
         # J 不一致或加载失败则回退到默认同序列 ref。
-        if self.split_mode == "train" and self.ref_enhance:
+        if self.split_mode == "train" and self.ref_enhance and self.use_image:
             _pool = (self._sp_rels.get(species_name) if self.ref_enhance == "cross_seq"
                      else self._base_rels.get(data["rel"].rsplit("/", 1)[0]))
             if _pool:

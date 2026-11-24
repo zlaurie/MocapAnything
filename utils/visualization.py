@@ -52,6 +52,8 @@ def plot_bvh_compare(
         bitrate: bitrate for mp4
         wild_flag: if True, only show prediction and ignore GT
     """
+    # local import: utils.rotation -> utils.mesh -> utils.visualization is circular at module level
+    from .rotation import bvh_to_joints_rot, rot6d_to_fk_positions
 
     def _build_edges_from_parents(parents, joint_count):
         edges = []

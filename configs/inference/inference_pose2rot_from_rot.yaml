@@ -1,0 +1,55 @@
+### examples/custom_rig/inference_pose2rot_from_pos.yaml ###
+# python -m inference.pose2rot --config examples/custom_rig/inference_pose2rot_from_pos.yaml
+# Your own rig after examples/custom_rig/run.sh stages 1-8 (written to ./zoo).
+# Feeds GT joint positions of whole test clips to pose2rot and compares predicted vs GT rotations.
+
+# Released weights: the pos2rot half of the end-to-end checkpoint is extracted automatically.
+# A standalone checkpoint from train.pose2rot also works (e.g. ./checkpoints/pose2rot/<exp>/pose2rot_ckpt_best.pt),
+# as long as model.params below match the config it was trained with.
+checkpoint: ./checkpoints/video2pos2rot_epoch60.pt
+
+model:
+  target: models.v2.pose2rot.model.Pose2RotMemoryRestModel
+  params:   # released recipe (configs/train/train_video2pose2rot_multidata.yaml, p2r_cfg)
+    q_dim: 256
+    rest_layers: 4
+    pose_layers: 4
+    memory_layers: 4
+    decoder_layers: 8
+    num_heads: 8
+    joint_embed_dim: 768
+    temporal_window: 2
+    temporal_dropout: 0.1
+    decoder_cond_mode: add
+    pose_rest_film: true
+    memory_rest_film: true
+    decoder_rest_film: true
+    pose_use_graph: true
+    use_grad_checkpoint: false
+    decoder_use_cross_layers: 6
+    num_memory: -1   # released model conditions on the reference frame (frame 0), no FPS memory bank
+
+data:
+  bvh_dir: zoo/bvh
+  character_base_dir: zoo/characters_face_zplus
+  # which animal to test (folder prefix before "#" in demo/data/zoo1030/bvh, e.g. Horse, Trex, Raptor);
+  # null → all species allowed by split_json / limit_species_debug
+  species: avatar
+  # split_json: null → every clip of the species. Fair for the released weights only if the species
+  # is in the released test split (Tyranno is "unseen"); other clips were part of its training data.
+  # datasets/zoo1030/selected_test_split_release.json → only the released test clips (7 in the demo data)
+  split_json: null
+  split_group: null          # with a split_json: seen / rare / unseen
+  limit_species_debug: []    # used when species is null
+  memory_pkl_path: null      # released model was trained without a memory bank
+  min_frames: 16
+  # long clips run in overlapping chunks of this many frames (memory grows with chunk_size^2);
+  # results equal a single pass. null → whole clip in one pass.
+  chunk_size: 128
+  chunk_margin: null   # null → computed from the model: temporal_window × (pose_layers + decoder_layers)
+
+output:
+  save_dir: ./outputs/custom_rig_pose2rot
+  export_bvh: true
+  export_video: true   # <clip>_bvh_compare.mp4: Pred (blue) vs GT (red) skeletons
+  fps: 30              # BVH frame time is 1/30 s

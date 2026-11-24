@@ -1,0 +1,438 @@
+### positions_json.py ###
+# Positions-only input for pose2rot: {timestamp_ms: {track_id: {joint_id: [x, y, z]}}}
+# (e.g. a tracking export). Builds the same per-clip sample dict as
+# AnySpeciesPoseDataset.__getitem__, so the model and collate_anyspecies_padded work unchanged.
+#
+# Such data has no rig and no rotations, but the model needs a rig (rest pose) and one
+# reference frame with known rotations. Both are built here:
+#   - rig: a neutral T-pose (per-bone rest directions of the layout) with the data's bone
+#     lengths. The model was trained on T/A-pose rigs; using a frame of the motion as the rest
+#     pose instead was measured to be ~3x worse.
+#   - reference frame (ref_frame): its local rotations relative to that T-pose, solved from its
+#     positions (Kabsch for joints with several children, minimal swing for one child). Only
+#     this frame; all other frames are predicted by the model. Twist is not observable, so the
+#     reference uses zero twist.
+# rot6d_a is a placeholder (the reference rotations repeated), not ground truth — no rotation
+# metrics can be computed from it.
+import json
+import os
+import sys
+
+import numpy as np
+import torch
+
+from utils import bvh as BVH
+from utils.logger import logger
+from utils.transforms3d import rotation_6d_to_matrix
+from data.loader_v2 import MAX_JOINTS
+
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+from preprocess.build_species_info import auto_clean, create_topology_edge_relations, make_t5_encoder
+
+# (json joint id, joint name, parent json id, T-pose direction of the bone from the parent),
+# OpenPose BODY_25 ids + "35" (head center). Directions are Y-up, facing +Z, left = +X; body
+# bones from a standard humanoid T-pose (Mixamo), face points from their mean position around
+# the head center in tracking data. Order is depth-first (parents before children). Missing
+# joints are dropped and their children re-attached to the nearest kept ancestor.
+# Optional 5th field on a hinge joint (elbow, knee): the direction its child bone folds toward
+# in the T-pose frame (forearm forward, shin backward). The reference frame's twist of the
+# bone above (upper arm, thigh) is then chosen so the limb bends around that hinge instead of
+# an arbitrary axis; measured on the soccer clip: hands 18.8 → 9.2 cm.
+# 25-28 (tennis): two points rigidly fixed on each hand (wrist→25 9.0 cm, wrist→26 11.9 cm,
+# 54° apart), 25/27 on the thumb side (in front of 26/28 when the arm hangs), in the plane of
+# the forearm. With two children the hand's full rotation, twist included, is observable.
+# Directions: hand axis = forearm (neutral wrist), palm down, thumb side forward.
+BODY25_LAYOUT = [
+    ("8", "Hips", None, None),
+    ("9", "RightUpLeg", "8", (-0.97, -0.15, 0.2)), ("10", "RightLeg", "9", (0, -1, 0), (0, 0, -1)),
+    ("11", "RightFoot", "10", (0, -1, -0.1)), ("22", "RightToeBase", "11", (-0.2, -0.35, 0.9)),
+    ("12", "LeftUpLeg", "8", (0.97, -0.15, 0.2)), ("13", "LeftLeg", "12", (0, -1, 0), (0, 0, -1)),
+    ("14", "LeftFoot", "13", (0, -1, -0.1)), ("19", "LeftToeBase", "14", (0.2, -0.35, 0.9)),
+    ("1", "Neck", "8", (0, 1, -0.05)),
+    ("2", "RightArm", "1", (-0.91, -0.38, -0.15)), ("3", "RightForeArm", "2", (-1, 0, 0), (0, 0, 1)), ("4", "RightHand", "3", (-1, 0, 0)),
+    ("27", "RightHandIndex1", "4", (-0.82, 0, 0.57)), ("28", "RightHandPinky1", "4", (-0.95, 0, -0.33)),
+    ("5", "LeftArm", "1", (0.91, -0.38, -0.15)), ("6", "LeftForeArm", "5", (1, 0, 0), (0, 0, 1)), ("7", "LeftHand", "6", (1, 0, 0)),
+    ("25", "LeftHandIndex1", "7", (0.82, 0, 0.57)), ("26", "LeftHandPinky1", "7", (0.95, 0, -0.33)),
+    ("35", "Head", "1", (0, 0.98, 0.2)),
+    ("0", "Nose", "35", (0, -0.14, 0.99)),
+    ("15", "RightEye", "35", (-0.49, 0.12, 0.86)), ("16", "LeftEye", "35", (0.49, 0.12, 0.86)),
+    ("17", "RightEar", "35", (-0.92, -0.36, 0.11)), ("18", "LeftEar", "35", (0.92, -0.36, 0.11)),
+]
+LAYOUTS = {"body25": BODY25_LAYOUT}
+
+# Layout joints some exports lack, built from others when missing: json id -> ids averaged.
+# Head center = ear midpoint (tennis has no 35; on the soccer clip, where both exist: 2.9 cm
+# mean error). Without it the face points hang off the neck with head-center directions.
+DERIVED_JOINTS = {"35": ("17", "18")}
+
+# Joint ids each sport's tracking provides (data.joint_ids: <sport> keeps only these). Older
+# exports can carry more (the soccer skeletons_soccer.json also has 15, 16, 35); models fine-tuned on
+SPORT_JOINT_IDS = {
+    "soccer": ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "17", "18", "19", "22"],
+}
+
+# Output on a target rig (data.rig_bvh): json joint id -> (rig joint that receives the json
+# joint's rotation, rig joint at the json joint's position). The rotation goes to the rig joint
+# where the same child bones branch: BODY25's neck carries both arms and the head, which on a
+# Mixamo rig branch at Spine2. Position None (head center, face points): no rig joint there, the
+# layout direction is kept. Rig joints not listed keep their rest rotation relative to their
+# parent (spine, neck chain, clavicles, toes, fingers, twist bones, eyes).
+MIXAMO_MAP = {
+    "8": ("Hips", "Hips"),
+    "9": ("RightUpLeg", "RightUpLeg"), "10": ("RightLeg", "RightLeg"), "11": ("RightFoot", "RightFoot"), "22": (None, "RightToe_End"),
+    "12": ("LeftUpLeg", "LeftUpLeg"), "13": ("LeftLeg", "LeftLeg"), "14": ("LeftFoot", "LeftFoot"), "19": (None, "LeftToe_End"),
+    "1": ("Spine2", "Neck"),
+    "2": ("RightArm", "RightArm"), "3": ("RightForeArm", "RightForeArm"), "4": ("RightHand", "RightHand"),
+    "5": ("LeftArm", "LeftArm"), "6": ("LeftForeArm", "LeftForeArm"), "7": ("LeftHand", "LeftHand"),
+    "35": ("Head", None),
+}
+RIG_MAPS = {"mixamo": MIXAMO_MAP}
+
+IDENTITY_6D = np.array([1, 0, 0, 0, 1, 0], dtype=np.float32)   # first two rows of I (dataset convention)
+
+
+def _ref_frame(cfg):
+    return cfg.get("ref_frame", cfg.get("rest_frame", 0))
+
+
+def _to_y_up(p, up_axis):
+    if up_axis == "y":
+        return p
+    if up_axis == "z":   # (x, y, z) z-up -> (x, z, -y) y-up, a proper rotation
+        return np.stack([p[..., 0], p[..., 2], -p[..., 1]], axis=-1)
+    raise ValueError(f"up_axis must be 'y' or 'z', got {up_axis}")
+
+
+def _yaw_to_face_z(P, names, frame):
+    """Rotate about Y so the character faces +Z at `frame` (left = +X, like the zoo rigs)."""
+    idx = {n: i for i, n in enumerate(names)}
+    for l, r in (("LeftUpLeg", "RightUpLeg"), ("LeftArm", "RightArm")):
+        if l in idx and r in idx:
+            left = P[frame, idx[l]] - P[frame, idx[r]]
+            break
+    else:
+        logger.warning("no left/right pair to find the facing direction; keeping the input yaw")
+        return P
+    left[1] = 0.0
+    fwd = np.cross(left / np.linalg.norm(left), [0.0, 1.0, 0.0])   # left x up = forward
+    a = -np.arctan2(fwd[0], fwd[2])
+    R = np.array([[np.cos(a), 0, np.sin(a)], [0, 1, 0], [-np.sin(a), 0, np.cos(a)]])
+    return P @ R.T
+
+
+def load_rig(cfg):
+    """Target rig (data.rig_bvh: a rest-pose BVH, Y-up, facing +Z, left = +X, e.g. an avatar's
+    zoo/characters_face_zplus/<name>/rest.bvh) and its json joint map (data.rig_map). None if unset."""
+    if not cfg.get("rig_bvh"):
+        return None
+    anim, names, _ = BVH.load(cfg["rig_bvh"])
+    rest = np.zeros((len(names), 3))
+    for j, p in enumerate(anim.parents):
+        rest[j] = anim.offsets[j] + (rest[p] if p >= 0 else 0.0)
+    m = cfg.get("rig_map", "mixamo")
+    m = RIG_MAPS[m] if isinstance(m, str) else m
+    idx = {n.split(":")[-1]: i for i, n in enumerate(names)}   # "mixamorig:Hips" -> "Hips"
+    missing = {n for v in m.values() for n in v if n is not None and n not in idx}
+    if missing:
+        raise RuntimeError(f"rig_map joints not in {cfg['rig_bvh']}: {sorted(missing)}")
+    return {"names": names, "parents": np.asarray(anim.parents), "offsets": anim.offsets, "rest": rest,
+            "idx": idx, "map": m}
+
+
+def _layout_on_rig(layout, rig):
+    """Rest directions taken from the rig wherever both ends of the bone are rig joints."""
+    pos = {jid: rig["map"].get(jid, (None, None))[1] for jid, *_ in layout}
+    out = []
+    for jid, name, par, d, f in layout:
+        if par is not None and pos[jid] and pos.get(par):
+            d = tuple(rig["rest"][rig["idx"][pos[jid]]] - rig["rest"][rig["idx"][pos[par]]])
+        out.append((jid, name, par, d, f))
+    return out
+
+
+def to_rig_rotations(rot6d, clip, rig):
+    """Local rotations [T,J,6] on the json rig -> local rotations [T,R,6] on the target rig.
+    Each mapped rig joint gets the global rotation of its json joint; the others keep their rest
+    rotation relative to their parent. Valid because the json rig's rest directions are the rig's."""
+    M = rotation_6d_to_matrix(torch.from_numpy(np.asarray(rot6d, dtype=np.float64))).numpy()
+    G = np.zeros_like(M)
+    for j, p in enumerate(clip["parents"]):
+        G[:, j] = M[:, j] if p < 0 else G[:, p] @ M[:, j]
+    owner = {rig["idx"][rig["map"][jid][0]]: k for k, jid in enumerate(clip["ids"])
+             if rig["map"].get(jid, (None,))[0]}
+    T, R = len(M), len(rig["names"])
+    Ga, La = np.zeros((T, R, 3, 3)), np.zeros((T, R, 3, 3))
+    for a, p in enumerate(rig["parents"]):
+        if a in owner:
+            Ga[:, a] = G[:, owner[a]]
+        else:
+            Ga[:, a] = np.eye(3) if p < 0 else Ga[:, p]
+        La[:, a] = Ga[:, a] if p < 0 else np.swapaxes(Ga[:, p], -1, -2) @ Ga[:, a]
+    return La[:, :, :2, :].reshape(T, R, 6).astype(np.float32)   # first two rows (dataset convention)
+
+
+def _bad_frames(P, parents):
+    """Frames with a collapsed or exploded bone (tracker re-init, glitches): any bone of zero
+    length or outside [1/3, 3] x its median length over the track."""
+    L = np.linalg.norm(P[:, 1:] - P[:, parents[1:]], axis=-1)
+    med = np.median(L, axis=0)
+    return ~np.isfinite(P).all(axis=(1, 2)) | ((L < 1e-6) | (L > 3 * med) | (L < med / 3)).any(axis=1)
+
+
+def _split_at(run, bad):
+    out, cur = [], []
+    for i in run:
+        if not bad[i]:
+            cur.append(i)
+        elif cur:
+            out.append(cur)
+            cur = []
+    if cur:
+        out.append(cur)
+    return out
+
+
+def _split_runs(ts, max_gap):
+    runs, cur = [], [0]
+    for i in range(1, len(ts)):
+        if ts[i] - ts[i - 1] <= max_gap:
+            cur.append(i)
+        else:
+            runs.append(cur)
+            cur = [i]
+    runs.append(cur)
+    return runs
+
+
+def solve_frame_rotations(offsets, parents, pos, fold=None):
+    """Local rotations (row 6D, dataset convention) of one frame relative to a rest pose whose
+    rotations are identity. offsets [J,3] rest bone offsets, pos [J,3] joint positions,
+    fold [J] optional fold direction of hinge joints (see BODY25_LAYOUT)."""
+    J = len(parents)
+    children = [[c for c in range(J) if parents[c] == j] for j in range(J)]
+    fold = fold or [None] * J
+
+    def frame(u, n):        # orthonormal basis (columns) from a bone direction and a plane normal
+        a = u / np.linalg.norm(u)
+        b = n - a * (a @ n)
+        b = b / np.linalg.norm(b)
+        return np.stack([a, b, np.cross(a, b)], axis=1)
+
+    def kabsch(src, dst):   # rotation R minimizing sum |R src_i - dst_i|^2
+        U, _, Vt = np.linalg.svd(src.T @ dst)
+        d = np.sign(np.linalg.det(Vt.T @ U.T))
+        return Vt.T @ np.diag([1.0, 1.0, d]) @ U.T
+
+    def swing(a, b):        # smallest rotation taking direction a to direction b
+        a, b = a / np.linalg.norm(a), b / np.linalg.norm(b)
+        v, c = np.cross(a, b), float(a @ b)
+        if np.linalg.norm(v) < 1e-9:
+            return np.eye(3) if c > 0 else -np.eye(3)
+        K = np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
+        return np.eye(3) + K + K @ K / (1.0 + c)
+
+    R_glob = [None] * J
+    for j in range(J):   # parents come before children
+        R_par = np.eye(3) if parents[j] < 0 else R_glob[parents[j]]
+        C = children[j]
+        if len(C) >= 2:
+            R_glob[j] = kabsch(offsets[C], pos[C] - pos[j])
+        elif len(C) == 1:
+            R_glob[j] = swing(R_par @ offsets[C[0]], pos[C[0]] - pos[j]) @ R_par
+            c = C[0]
+            if fold[c] is not None and len(children[c]) == 1:
+                # two-bone limb j -> c -> g: align the bend plane with the hinge (unless nearly straight)
+                g = children[c][0]
+                upper, lower = pos[c] - pos[j], pos[g] - pos[c]
+                n = np.cross(upper, lower)
+                if np.linalg.norm(n) > 0.05 * np.linalg.norm(upper) * np.linalg.norm(lower):
+                    n_rest = np.cross(offsets[c], np.asarray(fold[c], dtype=np.float64))
+                    R_glob[j] = frame(upper, n) @ frame(offsets[c], n_rest).T
+        else:
+            R_glob[j] = R_par   # leaf: nothing observable, keep the parent's orientation
+    local = [R_glob[j] if parents[j] < 0 else R_glob[parents[j]].T @ R_glob[j] for j in range(J)]
+    return np.stack([L.reshape(9)[:6] for L in local]).astype(np.float32)
+
+
+def get_layout(cfg, rig):
+    layout = cfg.get("layout", "body25")
+    layout = LAYOUTS[layout] if isinstance(layout, str) else layout
+    layout = [tuple(x) + (None,) * (5 - len(x)) for x in layout]  # (id, name, parent[, rest_dir[, fold]])
+    if rig is not None:
+        layout = _layout_on_rig(layout, rig)
+    return layout
+
+def load_positions_json(cfg, rig=None):
+    """Returns a list of clips: ids, names, parents, rest_dirs, fold, positions [T,J,3] (y-up, meters),
+    frametime. rig (load_rig): rest directions taken from that rig."""
+    layout = get_layout(cfg, rig)
+    data = json.load(open(cfg["json_path"]))
+
+    # frames per player
+    players = {}
+    for t, frame in data.items():
+        for player_id, joints in frame.items():
+            players.setdefault(player_id, []).append((int(t), joints))
+    if not players:
+        raise RuntimeError(f"no skeletons in {cfg['json_path']}")
+    player_id = cfg.get("track") or max(players, key=lambda k: len(players[k]))
+    frames = sorted(players[str(player_id)], key=lambda x: x[0])
+    logger.info(f"[json] track {player_id}: {len(frames)} frames ({len(players)} track(s) in file)")
+
+    ids = sorted({k for _, j in frames for k in j})
+    ts = np.array([t for t, _ in frames], dtype=np.int64)
+    P = np.full((len(frames), len(ids), 3), np.nan)
+    for i, (_, j) in enumerate(frames):
+        for k, jid in enumerate(ids):
+            if jid in j:
+                P[i, k] = j[jid]
+    return track_clips(ts, ids, P, cfg, layout)
+
+
+def track_clips(ts, ids, P, cfg, layout, tag=""):
+    """One track as arrays -> clips (see load_positions_json). ts [N] ms (sorted), ids [K] json
+    joint ids, P [N,K,3] positions in the file's axes (NaN = joint missing from that frame).
+    tag: inserted in the clip names (e.g. the track id when several tracks are loaded)."""
+    ids = [str(i) for i in ids]
+    P = np.asarray(P, dtype=np.float64)
+    col = {jid: k for k, jid in enumerate(ids)}
+
+    derived = set()
+    for jid, src in DERIVED_JOINTS.items():
+        if not all(s in col for s in src):
+            continue
+        if jid not in col:
+            col[jid] = len(ids)
+            ids = ids + [jid]
+            P = np.concatenate([P, np.full_like(P[:, :1], np.nan)], axis=1)
+        fill = np.isnan(P[:, col[jid]]).any(-1) & np.isfinite(P[:, [col[s] for s in src]]).all(axis=(1, 2))
+        if fill.any():
+            P[fill, col[jid]] = P[fill][:, [col[s] for s in src]].mean(axis=1)
+            derived.add(jid)
+    if derived:
+        logger.info(f"[json] joints built from others where missing: {sorted(derived)}")
+
+    # keep layout joints present in every frame; re-parent across dropped joints
+    present = {jid for jid in ids if np.isfinite(P[:, col[jid]]).all()}
+    joint_ids = cfg.get("joint_ids")   # sport name or list of ids: other joints are dropped like missing ones
+    if joint_ids:
+        present &= set(SPORT_JOINT_IDS[joint_ids] if isinstance(joint_ids, str) else map(str, joint_ids))
+    by_id = {jid: (name, par, d, f) for jid, name, par, d, f in layout}
+    kept = [jid for jid, *_ in layout if jid in present]
+    if not kept or kept[0] != layout[0][0]:
+        raise RuntimeError(f"root joint '{layout[0][0]}' is not present in every frame")
+    dropped = [jid for jid, *_ in layout if jid not in present]
+    if dropped:
+        logger.info(f"[json] joints missing from some frames, dropped: {[by_id[j][0] for j in dropped]}")
+
+    def kept_parent(jid):
+        p = by_id[jid][1]
+        while p is not None and p not in kept:
+            p = by_id[p][1]
+        return p
+
+    names = [by_id[j][0] for j in kept]
+    parents = np.array([-1 if kept_parent(j) is None else kept.index(kept_parent(j)) for j in kept])
+    rest_dirs = [by_id[j][2] for j in kept]
+    fold = [by_id[j][3] for j in kept]
+
+    P = _to_y_up(P[:, [col[k] for k in kept]], cfg.get("up_axis", "z"))
+
+    dt = float(np.median(np.diff(ts))) if len(ts) > 1 else 40.0
+    runs = _split_runs(ts, max_gap=1.5 * dt)
+    if cfg.get("drop_bad_frames", False):   # bad frames split runs like gaps
+        bad = _bad_frames(P, parents)
+        runs = [r for run in runs for r in _split_at(run, bad)]
+        logger.info(f"[json] {int(bad.sum())} bad frame(s) dropped (collapsed / exploded bones)")
+    stride = cfg.get("frame_stride", 1)   # keep every n-th frame (e.g. 2: 50 fps stream -> 25 fps)
+    clips = []
+    for k, run in enumerate(runs):
+        if len(run) < cfg.get("min_frames", 16):
+            continue
+        run = run[::stride]
+        #clip_P = _yaw_to_face_z(P[run], names, min(_ref_frame(cfg), len(run) - 1))
+        clips.append({
+            "rel": f"{cfg.get('species', 'json')}#{tag}run{k}_{ts[run[0]]}",
+            "ids": kept,
+            "names": names,
+            "parents": parents,
+            "rest_dirs": rest_dirs,
+            "fold": fold,
+            #"positions": clip_P,
+            "positions": P[run],
+            "frametime": stride * dt / 1000.0,
+        })
+    logger.info(f"[json] {len(clips)} continuous clip(s) of >= {cfg.get('min_frames', 16)} frames, "
+                f"{len(names)} joints, {1000.0 / dt:.1f} fps" + (f", every {stride} frames kept" if stride > 1 else ""))
+    return clips
+
+
+def build_sample(clip, cfg, t5_embed):
+    """Same fields as AnySpeciesPoseDataset._getitem_impl (test mode, whole clip).
+    Returns (sample, rest offsets [J,3] in meters)."""
+    names, parents, P = clip["names"], clip["parents"], clip["positions"]
+    T, J, _ = P.shape
+    r = min(_ref_frame(cfg), T - 1)
+    pos_rel = P - P[:, :1]
+
+    lengths = np.zeros(J)
+    for j in range(1, J):
+        lengths[j] = np.median(np.linalg.norm(P[:, j] - P[:, parents[j]], axis=1))
+    have_dirs = all(d is not None for d in clip["rest_dirs"][1:])
+    offsets = np.zeros((J, 3))
+    if have_dirs:
+        # neutral T-pose rig with the data's bone lengths; reference frame solved against it
+        for j in range(1, J):
+            d = np.asarray(clip["rest_dirs"][j], dtype=np.float64)
+            offsets[j] = d / np.linalg.norm(d) * lengths[j]
+        ref_rot = solve_frame_rotations(offsets, parents, pos_rel[r], clip.get("fold"))
+    else:
+        logger.warning("layout has no T-pose directions: using the reference frame as the rest pose "
+                       "(measured ~3x worse; add a 4th field [dx, dy, dz] per joint to the layout)")
+        for j in range(1, J):
+            offsets[j] = P[r, j] - P[r, parents[j]]
+        ref_rot = np.broadcast_to(IDENTITY_6D, (J, 6)).copy()
+
+    # loader normalization: position / global_scale with global_scale = max|position|; the npz
+    # position is the BVH position times 1/E (E = character bbox extent) while offset_a is the raw
+    # BVH offset / global_scale, so offsets end up E times larger than positions. Reproduce that,
+    # with E = bbox extent of the rest-pose joints (no mesh here).
+    rest_glob = np.zeros((J, 3))
+    for j in range(1, J):
+        rest_glob[j] = rest_glob[parents[j]] + offsets[j]
+    M = float(np.abs(pos_rel).max())
+    E = float(np.ptp(rest_glob, axis=0).max())
+    gscale = M / E
+    position = (pos_rel / M).astype(np.float32)
+    offset_a = (offsets / M * E).astype(np.float32)
+
+    edge_rel, topo_rel = create_topology_edge_relations(parents, max_path_len=5)
+    static_rot = np.zeros(J, dtype=np.bool_)
+    if cfg.get("static_leaves", True):   # no child → rotation unobservable from positions: keep the reference
+        static_rot[[j for j in range(J) if j not in set(parents.tolist())]] = True
+    static_pos = np.zeros(J, dtype=np.bool_)
+    static_pos[0] = True
+
+    rot = np.broadcast_to(ref_rot, (T, J, 6)).copy()   # placeholder, NOT ground truth
+    ref_pos = position[r]
+    # like BVHReader: rig arrays come padded to MAX_JOINTS (zero offsets, parent -2)
+    parent_pad = np.full(MAX_JOINTS, -2, dtype=np.int64)
+    parent_pad[:J] = parents
+    offset_pad = np.zeros((MAX_JOINTS, 3), dtype=np.float32)
+    offset_pad[:J] = offset_a
+    return {
+        "rel": clip["rel"], "species": cfg.get("species", "json"),
+        "F": T, "J": J, "W": T, "global_scale": np.float32(gscale),
+        "position": position, "ref_position": ref_pos,
+        "graph_hop": topo_rel.astype(np.int64), "graph_edge": edge_rel.astype(np.int64),
+        "joint_t5embed": t5_embed([auto_clean(n) for n in names]).astype(np.float32),
+        "static_rot_joint_mask": static_rot, "static_pos_joint_mask": static_pos,
+        "memory_pose": ref_pos[None], "memory_rot6d": ref_rot[None],
+        "rot6d_a": rot, "ref_rot6d_a": ref_rot,
+        "parent_a": parent_pad[None], "offset_a": offset_pad[None],
+        "image_embed": np.zeros((T, 1, 1), dtype=np.float32), "ref_image_embed": np.zeros((1, 1), dtype=np.float32),
+    }, offsets
+
+
+def make_embedder(cfg):
+    return make_t5_encoder(cfg.get("t5_model", "t5-base"))

@@ -1,0 +1,130 @@
+# Training windows from positions-only tracking data (npz per track, preprocess/malt_to_positions.py),
+# for position-only fine-tuning of pose2rot (train/pose2rot.py with data.source: positions).
+#
+# Clips, rig and normalization are those of inference on a positions JSON (data/positions_json.py):
+# gap-free runs of a track, a neutral T-pose rig with the track's bone lengths, positions / max|pos|.
+# The reference frame's rotations are solved from its positions (solve_frame_rotations); there are
+# no ground-truth rotations, so rot6d_a is a placeholder and only position losses can be used.
+# Train: random windows, reference frame anywhere in the clip (as the zoo loader), random yaw.
+# Test: fixed windows, reference = first frame of the clip (as inference).
+# Split: the last data.test_fraction of each track's time span is the test set.
+import glob
+import os
+import random
+
+import numpy as np
+import torch
+from torch.utils.data import Dataset
+
+from data.loader_v2 import collate_anyspecies_padded
+from data.positions_json import build_sample, get_layout, load_rig, make_embedder, solve_frame_rotations, track_clips
+from utils.logger import logger
+
+
+def _yaw(a):
+    return np.array([[np.cos(a), 0, np.sin(a)], [0, 1, 0], [-np.sin(a), 0, np.cos(a)]], dtype=np.float32)
+
+
+class PositionsWindowDataset(Dataset):
+    def __init__(self, cfg, split_mode, window):
+        self.split_mode = split_mode
+        self.window = window
+        self.augment_yaw = split_mode == "train" and cfg.get("augment_yaw", True)
+        test_fraction = cfg.get("test_fraction", 0.1)
+
+        patterns = cfg["positions_glob"]
+        patterns = [patterns] if isinstance(patterns, str) else patterns
+        files = sorted({f for p in patterns for f in glob.glob(p)})
+        if not files:
+            raise RuntimeError(f"no npz matches data.positions_glob={patterns}")
+
+        layout = get_layout(cfg, load_rig(cfg))
+        embedder, t5_cache = make_embedder(cfg), {}
+
+        def embed(names):   # same joint names for every clip: encode once
+            key = tuple(names)
+            if key not in t5_cache:
+                t5_cache[key] = embedder(names)
+            return t5_cache[key]
+
+        self.clips = []
+        for path in files:
+            d = np.load(path)
+            ts, ids, P = d["ts"], [str(i) for i in d["joint_ids"]], d["positions"]
+            cut = ts[0] + (1.0 - test_fraction) * (ts[-1] - ts[0])
+            sel = ts < cut if split_mode == "train" else ts >= cut
+            if sel.sum() < 2:
+                continue
+            tag = os.path.splitext(os.path.basename(path))[0] + "_"
+            for clip in track_clips(ts[sel], ids, P[sel], cfg, layout, tag=tag):   # applies data.frame_stride
+                if len(clip["positions"]) < window:
+                    continue
+                sample, offsets = build_sample(clip, {**cfg, "ref_frame": 0}, embed)
+                for k in ("rot6d_a", "image_embed", "memory_pose", "memory_rot6d"):
+                    sample.pop(k)
+                pos_rel = clip["positions"] - clip["positions"][:, :1]
+                self.clips.append({
+                    "base": sample, "offsets": offsets, "parents": clip["parents"], "fold": clip["fold"],
+                    "pos_scale": np.float32(np.abs(pos_rel).max()),   # meters per unit of sample["position"]
+                })
+        del embedder
+        if not self.clips:
+            raise RuntimeError(f"no {split_mode} clip of >= {window} frames in {files}")
+
+        # windows: (clip index, start), non-overlapping
+        self.windows = [(c, s) for c, clip in enumerate(self.clips)
+                        for s in range(0, clip["base"]["F"] - window + 1, window)]
+        max_test = cfg.get("max_test_windows")
+        if split_mode != "train" and max_test and len(self.windows) > max_test:
+            keep = np.linspace(0, len(self.windows) - 1, max_test).round().astype(int)
+            self.windows = [self.windows[i] for i in keep]
+        # train: data.train_windows_per_epoch random windows per epoch (any start, uniform over all
+        # possible windows) instead of every non-overlapping window; null → all of them
+        self.per_epoch = cfg.get("train_windows_per_epoch") if split_mode == "train" else None
+        self.n_starts = [clip["base"]["F"] - window + 1 for clip in self.clips]
+        frames = sum(c["base"]["F"] for c in self.clips)
+        logger.info(f"[positions {split_mode}] {len(files)} file(s), {len(self.clips)} clip(s), {frames} frames "
+                    f"(frame_stride {cfg.get('frame_stride', 1)}), {len(self.windows)} windows of {window}"
+                    + (f", {self.per_epoch} random ones per epoch" if self.per_epoch else ""))
+
+    def __len__(self):
+        return self.per_epoch or len(self.windows)
+
+    def __getitem__(self, idx):
+        if self.per_epoch:
+            c = random.choices(range(len(self.clips)), weights=self.n_starts)[0]
+            s = random.randint(0, self.n_starts[c] - 1)
+        else:
+            c, s = self.windows[idx]
+        clip = self.clips[c]
+        base, W = clip["base"], self.window
+        F = base["F"]
+        if self.split_mode == "train":
+            if not self.per_epoch:
+                s = min(s + random.randint(0, W - 1), F - W)
+            r = random.randint(0, F - 1)
+        else:
+            r = 0
+        pos = base["position"][s:s + W]
+        ref_pos = base["position"][r]
+        if self.augment_yaw:   # root-relative positions, y-up: any rotation about y is a valid motion
+            R = _yaw(random.uniform(-np.pi, np.pi))
+            pos, ref_pos = pos @ R.T, ref_pos @ R.T
+        ref_rot = solve_frame_rotations(clip["offsets"], clip["parents"], ref_pos, clip["fold"])
+        J = base["J"]
+        return {
+            **base,
+            "rel": f"{base['rel']}@{s}", "F": W, "W": W,
+            "position": np.ascontiguousarray(pos, dtype=np.float32), "ref_position": ref_pos.astype(np.float32),
+            "memory_pose": ref_pos[None].astype(np.float32), "memory_rot6d": ref_rot[None],
+            "rot6d_a": np.broadcast_to(ref_rot, (W, J, 6)).copy(),   # placeholder, NOT ground truth
+            "ref_rot6d_a": ref_rot,
+            "image_embed": np.zeros((W, 1, 1), dtype=np.float32),
+            "pos_scale": clip["pos_scale"],
+        }
+
+
+def collate_positions(batch):
+    out = collate_anyspecies_padded(batch)
+    out["pos_scale"] = torch.tensor([b["pos_scale"] for b in batch], dtype=torch.float32)
+    return out

@@ -194,9 +194,15 @@ def process_bvh_root(bvh_root, out_pose_npz_root,
 
 # ==== Usage example ====
 if __name__ == "__main__":
-    zoo_root = "zoo"
-    bvh_root = os.path.join(zoo_root, "bvh")
-    out_pose_npz_root = os.path.join(zoo_root, "bvh_pose")
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dataset_root", default="zoo", help="holds bvh/; bvh_pose/ is written next to it")
+    ap.add_argument("--auto_scale", default="base_mesh", choices=["base_mesh", "bvh", "none"],
+                    help="bvh: from the skeleton, for datasets without characters_fix_facezplus meshes")
+    args = ap.parse_args()
+
+    bvh_root = os.path.join(args.dataset_root, "bvh")
+    out_pose_npz_root = os.path.join(args.dataset_root, "bvh_pose")
 
     process_bvh_root(bvh_root, out_pose_npz_root,
-                     auto_scale="base_mesh", fps=30)
+                     auto_scale=args.auto_scale, fps=30)

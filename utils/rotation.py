@@ -60,7 +60,10 @@ def rot6d_to_rotmat_tensor(rot_6d):
     b1 = F.normalize(a1, dim=1)
     b2 = F.normalize(a2 - (b1 * a2).sum(1, keepdim=True) * b1, dim=1)
     b3 = torch.cross(b1, b2, dim=1)
-    rotmat = torch.stack([b1, b2, b3], dim=-1)
+    # rows, not columns: the dataset's rot6d is the first two ROWS of the local rotation matrix
+    # (bvh_to_joints_rot), same as transforms3d.rotation_6d_to_matrix used to write BVH.
+    # Stacking as columns gave the transpose (inverse rotation) and wrong FK positions.
+    rotmat = torch.stack([b1, b2, b3], dim=-2)
     rotmat = rotmat.view(*rot_6d.shape[:-1], 3, 3)
     return rotmat
 

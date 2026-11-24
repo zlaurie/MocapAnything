@@ -96,7 +96,9 @@ def align_motion_bvhs(character_name, front, motion_root, motion_output_root, sk
     skipped = 0
     for motion_bvh in motion_paths:
         out_bvh = os.path.join(motion_output_root, os.path.basename(motion_bvh))
-        if skip_existing and os.path.exists(out_bvh):
+        # skip only if the aligned file is up to date: a re-exported motion with the same
+        # name (e.g. a new Mixamo download) is newer than the old output and gets redone
+        if skip_existing and os.path.exists(out_bvh) and os.path.getmtime(out_bvh) >= os.path.getmtime(motion_bvh):
             skipped += 1
             continue
         quadruped_character_restpose_alignment(motion_bvh, motion_output_root, front=front)
@@ -128,6 +130,7 @@ def align_one(
         and os.path.exists(target_bvh)
         and os.path.exists(os.path.join(target_dir, "base_mesh.obj"))
         and os.path.exists(os.path.join(target_dir, "front.npy"))
+        and os.path.getmtime(target_bvh) >= os.path.getmtime(rest_bvh)   # re-extracted character → redo
     )
     if character_ready:
         front = np.load(os.path.join(target_dir, "front.npy")).astype(np.float64)

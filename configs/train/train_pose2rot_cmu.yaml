@@ -1,0 +1,77 @@
+# Fine-tune the released pose2rot on the CMU motion capture database (humans; the released model saw none).
+# Data:     python -m preprocess.prepare_cmu --cmu_root datasets/cmu --out_root datasets/cmu_pose2rot
+# Weights:  python -m train.extract_pose2rot        (-> checkpoints/pose2rot_released.pt)
+# Train:    python -m train.pose2rot --config configs/train/train_pose2rot_cmu.yaml
+# Test = the subjects held out in datasets/cmu_pose2rot/split.json (y0 view, first seq_len frames of each clip).
+name: Pose2Rot fine-tuning on CMU
+
+runtime:
+  device: cuda
+  seed: 42
+  debug: false
+
+output:
+  checkpoint_root: ./checkpoints/pose2rot
+
+experiment:
+  exp: exp_pose2rot_cmu
+
+model:
+  target: models.v2.pose2rot.model.Pose2RotMemoryRestModel
+  params:   # released recipe — must match pretrain_ckpt exactly (load_pretrain_strict)
+    q_dim: 256
+    rest_layers: 4
+    pose_layers: 4
+    memory_layers: 4
+    decoder_layers: 8
+    num_heads: 8
+    joint_embed_dim: 768
+    temporal_window: 2
+    temporal_dropout: 0.1
+    decoder_cond_mode: add
+    pose_rest_film: true
+    memory_rest_film: true
+    decoder_rest_film: true
+    pose_use_graph: true
+    use_grad_checkpoint: false
+    decoder_use_cross_layers: 6
+    num_memory: -1   # conditions on a reference frame of the clip, no FPS memory bank
+
+train:
+  batch_size: 1
+  epochs: 30
+  grad_accum_steps: 4
+  lr: 0.00002     # fine-tuning: 5x below the from-scratch 1e-4
+  max_ckpt: 5     # keep last 5 epoch ckpts (+ best)
+  num_workers_train: 2
+  test_every: 1
+  pretrain_ckpt: ./checkpoints/pose2rot_released.pt
+
+  loss:
+    rot_loss_type: smooth_l1
+    vel_loss_type: smooth_l1
+    acc_loss_type: smooth_l1
+
+  weight:
+    root_wt: 0.1
+    fk_wt: 0.0
+    vel_wt: 1.0
+    acc_wt: 0.0
+    rot_wt: 1.0
+
+  vis_every: 5
+  weight_decay: 0.0
+
+eval:
+  batch_size: 1
+  num_workers: 2
+
+data:
+  seq_len: 16     # released recipe is 32; on a 4 GB GPU 32 and 24 overflow into shared memory (24: ~1.2 s/step, 16: ~0.32 s/step)
+  bvh_dir: datasets/cmu_pose2rot/bvh
+  cache_scale: true
+  limit_species_debug: []
+  mmap: true
+  split_json: datasets/cmu_pose2rot/split.json
+  train_memory_pkl_path: null
+  test_memory_pkl_path: null

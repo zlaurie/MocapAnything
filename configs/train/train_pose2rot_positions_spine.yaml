@@ -1,0 +1,87 @@
+# Fine-tune the released pose2rot on positions-only tracking data (no ground-truth rotations).
+# Data:     python -m preprocess.malt_to_positions --url https://internal-immersiv-source.buckets.immersiv.cloud/Replay/5ad76da7-31fa-4e2d-94a5-98e37fcb42fd/raw-position/stream.malt --out_dir datasets/tennis_positions
+# Weights:  python -m train.extract_pose2rot        (-> checkpoints/pose2rot_released.pt)
+# Train:    python -m train.pose2rot --config configs/train/train_pose2rot_positions.yaml
+# Loss: FK of the predicted rotations vs the input positions (cm) + their velocities, and a small
+# smoothness term on the rotations (utils/loss.compute_position_loss). Best checkpoint = lowest test mpjpe_cm.
+# Test = the last data.test_fraction of each track's time span, reference = first frame of each clip.
+name: Pose2Rot position-only fine-tuning
+
+runtime:
+  device: cuda
+  seed: 42
+  debug: false
+
+output:
+  checkpoint_root: ./checkpoints/p2r_spine
+
+experiment:
+  exp: exp_p2r_spine
+
+model:
+  target: models.v2.pose2rot.model.Pose2RotMemoryRestModel
+  params:   # released recipe — must match pretrain_ckpt exactly (load_pretrain_strict)
+    q_dim: 256
+    rest_layers: 4
+    pose_layers: 4
+    memory_layers: 4
+    decoder_layers: 8
+    num_heads: 8
+    joint_embed_dim: 768
+    temporal_window: 2
+    temporal_dropout: 0.1
+    decoder_cond_mode: add
+    pose_rest_film: true
+    memory_rest_film: true
+    decoder_rest_film: true
+    pose_use_graph: true
+    use_grad_checkpoint: false
+    decoder_use_cross_layers: 6
+    num_memory: -1   # conditions on a reference frame of the clip, no FPS memory bank
+
+train:
+  batch_size: 1
+  epochs: 30
+  grad_accum_steps: 4
+  lr: 0.00002     # fine-tuning: 5x below the from-scratch 1e-4
+  max_ckpt: 5
+  num_workers_train: 2
+  test_every: 1
+  pretrain_ckpt: ./checkpoints/pose2rot_released.pt
+
+  loss:
+    pos_loss_type: smooth_l1   # on cm: quadratic below 1 cm, linear above
+
+  weight:          # used with data.source: positions (rotation weights rot_wt / vel_wt / root_wt are ignored)
+    pos_wt: 1.0      # FK positions vs input positions
+    pos_vel_wt: 1.0  # their frame-to-frame velocities
+    rot_acc_wt: 0.0  # smoothness of the predicted rot6d (2nd difference); twist is not seen by the position losses
+
+  vis_every: 5
+  weight_decay: 0.0
+
+eval:
+  batch_size: 1
+  num_workers: 2
+
+data:
+  source: positions       # positions-only npz (data/positions_dataset.py) instead of the zoo / CMU BVH dataset
+  positions_glob: datasets/tennis_positions/*.npz   # one npz per track (preprocess/malt_to_positions.py); a list of globs works too
+  species: tennis         # name used in clip names
+  seq_len: 16             # as train_pose2rot_cmu.yaml (32 = released recipe, ran out of GPU memory with batch_size 4)
+  train_windows_per_epoch: 5000   # random train windows per epoch (≈ a CMU epoch: one window per clip); null → every window once
+  test_seq_len: 64        # test windows (batch size 1)
+  max_test_windows: 500   # test windows evenly spread over the test clips; null → all
+  test_fraction: 0.1      # last 10% of each track's time span = test set
+  frame_stride: 2         # 50 fps stream → 25 fps (the model's temporal attention works in frames); set the same data.frame_stride at inference
+  augment_yaw: true       # train: random rotation about the vertical axis
+  # same as inference (configs/inference/inference_pose2rot_full_json.yaml): the fine-tuned model expects the same rig
+  layout: body25
+  joint_ids: null
+  up_axis: z
+  min_frames: 16
+  static_leaves: true
+  drop_bad_frames: true
+  rig_bvh: datasets/rest.bvh
+  rig_map: mixamo
+  spine_target: curved

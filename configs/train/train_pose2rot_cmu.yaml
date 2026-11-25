@@ -54,10 +54,10 @@ train:
 
   weight:
     root_wt: 0.1
-    fk_wt: 0.0
-    vel_wt: 1.0
+    fk_wt: 1.0
+    vel_wt: 0.0
     acc_wt: 0.0
-    rot_wt: 1.0
+    rot_wt: 0.0
 
   vis_every: 5
   weight_decay: 0.0
@@ -67,7 +67,7 @@ eval:
   num_workers: 2
 
 data:
-  seq_len: 16     # released recipe is 32; on a 4 GB GPU 32 and 24 overflow into shared memory (24: ~1.2 s/step, 16: ~0.32 s/step)
+  seq_len: 32     # released recipe is 32; on a 4 GB GPU 32 and 24 overflow into shared memory (24: ~1.2 s/step, 16: ~0.32 s/step)
   bvh_dir: datasets/cmu_pose2rot/bvh
   cache_scale: true
   limit_species_debug: []

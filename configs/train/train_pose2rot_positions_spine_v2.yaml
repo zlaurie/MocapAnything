@@ -1,0 +1,113 @@
+# Fine-tune the released pose2rot on positions-only tracking data (no ground-truth rotations).
+# Data:     python -m preprocess.malt_to_positions --url https://internal-immersiv-source.buckets.immersiv.cloud/Replay/5ad76da7-31fa-4e2d-94a5-98e37fcb42fd/raw-position/stream.malt --out_dir datasets/tennis_positions
+# Weights:  python -m train.extract_pose2rot        (-> checkpoints/pose2rot_released.pt)
+# Train:    python -m train.pose2rot --config configs/train/train_pose2rot_positions_dir.yaml
+# Before:   python -m train.measure_position_terms --config configs/train/train_pose2rot_positions_dir.yaml
+#           (the loss terms on the starting weights, to set dir_wt / rot_acc_wt; and their floor)
+# Continues the spine fine-tuning (train_pose2rot_positions.yaml, spine_target: curved) from its
+# checkpoint, with a bone-direction term (dir_wt: the spine's pelvis / first spine bone split
+# costs per degree, not per cm), a rotation smoothness term (rot_acc_wt: rot_acc rose over the
+# whole first run) and more leaning windows (lean_weight). See datalab-skeleton's
+# src/pose2rot/FINETUNE.md, "Next fine-tuning".
+# Loss: FK of the predicted rotations vs the input positions (cm) + their velocities, and a small
+# smoothness term on the rotations (utils/loss.compute_position_loss). Best checkpoint = lowest test mpjpe_cm.
+# Test = the last data.test_fraction of each track's time span, reference = first frame of each clip.
+name: Pose2Rot position-only fine-tuning
+
+runtime:
+  device: cuda
+  seed: 42
+  debug: false
+
+output:
+  checkpoint_root: ./checkpoints/p2r_spine_v2
+
+experiment:
+  exp: exp_p2r_spine_v2
+
+model:
+  target: models.v2.pose2rot.model.Pose2RotMemoryRestModel
+  params:   # released recipe — must match pretrain_ckpt exactly (load_pretrain_strict)
+    q_dim: 256
+    rest_layers: 4
+    pose_layers: 4
+    memory_layers: 4
+    decoder_layers: 8
+    num_heads: 8
+    joint_embed_dim: 768
+    temporal_window: 2
+    temporal_dropout: 0.1
+    decoder_cond_mode: add
+    pose_rest_film: true
+    memory_rest_film: true
+    decoder_rest_film: true
+    pose_use_graph: true
+    use_grad_checkpoint: false
+    decoder_use_cross_layers: 6
+    num_memory: -1   # conditions on a reference frame of the clip, no FPS memory bank
+
+train:
+  batch_size: 1
+  epochs: 10       # continuation: the first run's 30 epochs from the released weights are done
+  grad_accum_steps: 4
+  lr: 0.00001     # continuation: half the first run's 2e-5
+  max_ckpt: 10     # every epoch kept: they are compared afterwards (spine, racket, head), not only on mpjpe
+  num_workers_train: 2
+  test_every: 1
+  pretrain_ckpt: ./checkpoints/p2r_spine/exp_p2r_spine/pose2rot_ckpt_epoch30.pt   # the first spine run's last epoch (= pose2rot_v2_spine.pt)
+
+  loss:
+    pos_loss_type: smooth_l1   # on cm: quadratic below 1 cm, linear above
+
+  weight:          # used with data.source: positions (rotation weights rot_wt / vel_wt / root_wt are ignored)
+    pos_wt: 1.0      # FK positions vs input positions
+    pos_vel_wt: 1.0  # their frame-to-frame velocities
+    rot_acc_wt: 5.0  # smoothness of the predicted rot6d (2nd difference); twist is not seen by the position losses.
+                     # First estimate (inference on 20 s of tennis): ~2% of the total; set from measure_position_terms
+    dir_wt: 1.0      # bone directions (utils/loss.bone_direction_error, data.dir_bones), L1, x dir_scale_cm.
+                     # First estimate: ~25% of the total; set from measure_position_terms (a fifth to a third)
+    dir_scale_cm: 10.0   # cm per unit of direction error (~ per radian): reads in cm next to loss_pos
+    ramp:            # these weights go from 0 to their value over the first epochs (train/pose2rot.ramped_weights)
+      keys: [dir_wt, rot_acc_wt]
+      epochs: 2
+
+  vis_every: 5
+  weight_decay: 0.0
+
+eval:
+  batch_size: 1
+  num_workers: 2
+
+data:
+  source: positions       # positions-only npz (data/positions_dataset.py) instead of the zoo / CMU BVH dataset
+  positions_glob: datasets/tennis_positions/*.npz   # one npz per track (preprocess/malt_to_positions.py); a list of globs works too
+  species: tennis         # name used in clip names
+  seq_len: 16             # as train_pose2rot_cmu.yaml (32 = released recipe, ran out of GPU memory with batch_size 4)
+  train_windows_per_epoch: 5000   # random train windows per epoch (≈ a CMU epoch: one window per clip); null → every window once
+  test_seq_len: 64        # test windows (batch size 1)
+  max_test_windows: 500   # test windows evenly spread over the test clips; null → all
+  test_fraction: 0.1      # last 10% of each track's time span = test set
+  frame_stride: 2         # 50 fps stream → 25 fps (the model's temporal attention works in frames); set the same data.frame_stride at inference
+  augment_yaw: true       # train: random rotation about the vertical axis
+  # same as inference (configs/inference/inference_pose2rot_full_json.yaml): the fine-tuned model expects the same rig
+  layout: body25
+  joint_ids: null
+  up_axis: z
+  min_frames: 16
+  static_leaves: true
+  drop_bad_frames: true
+  rig_bvh: datasets/rest.bvh
+  rig_map: mixamo
+  spine_target: curved   # spine joints 31-33 (data/positions_json.py SPINE_IDS): straight input, loss on a curved spine; straight = no change
+  # bones of the direction term ("parent-child" json ids): spine chain, legs, arms, neck -> head center.
+  # Not the hand points (25-28) nor the face (0, 15-18): short, noisy bones the division by the length
+  # would turn into large angles; nor the hip bones 8-9 / 8-12 and the shoulders 1-2 / 1-5: the tracking
+  # and the rig's rest pose disagree on them (no pelvis rotation matches the tracked hips).
+  dir_bones: ["8-31", "31-32", "32-33", "33-1",
+              "9-10", "10-11", "12-13", "13-14",
+              "2-3", "3-4", "5-6", "6-7",
+              "1-35"]
+  lean_weight:   # train windows drawn by their hips -> neck lean (max over the window, deg from vertical)
+    from_deg: 20   # weight 1 below
+    to_deg: 40     # max_weight from here on, linear between
+    max_weight: 4

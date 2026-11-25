@@ -10,6 +10,12 @@
 # target_position: what the loss compares the FK with (data.spine_target = "curved": the positions
 # with a curved spine, positions_json.track_clips; else the positions), cut and turned with them.
 # Split: the last data.test_fraction of each track's time span is the test set.
+# dir_joint_mask [J]: the joints whose bone from their parent is in data.dir_bones ("parent-child"
+# json ids), for the loss's bone-direction term (utils/loss.compute_position_loss, dir_wt);
+# spine_joint_mask [J]: the spine chain's bones (SPINE_BONES), for the test metric spine_deg.
+# data.lean_weight (train, random windows only): windows whose hips -> neck lean (deg from vertical,
+# max over the window) goes far forward drawn more often: weight 1 below from_deg, max_weight from
+# to_deg on, linear between; null: every window start alike.
 import glob
 import os
 import random
@@ -21,6 +27,24 @@ from torch.utils.data import Dataset
 from data.loader_v2 import collate_anyspecies_padded
 from data.positions_json import build_sample, get_layout, load_rig, make_embedder, solve_frame_rotations, track_clips
 from utils.logger import logger
+
+
+SPINE_BONES = ("8-31", "31-32", "32-33", "33-1")
+LEAN_ENDS = ("8", "1")   # mid hip, neck
+
+
+def _bone_mask(ids, parents, bones):
+    """[J] bool: joint k is the child of one of these "parent-child" bones (with that parent kept)."""
+    bones = set(bones)
+    return np.array([p >= 0 and f"{ids[p]}-{jid}" in bones for jid, p in zip(ids, parents)], dtype=np.bool_)
+
+
+def _window_leans(position, ids, window):
+    """[F - window + 1] max hips -> neck angle from vertical (deg) over each window (y-up)."""
+    hips, neck = (ids.index(j) for j in LEAN_ENDS)
+    torso = position[:, neck] - position[:, hips]
+    lean = np.degrees(np.arccos(np.clip(torso[:, 1] / np.maximum(np.linalg.norm(torso, axis=-1), 1e-9), -1, 1)))
+    return np.lib.stride_tricks.sliding_window_view(lean, window).max(axis=-1)
 
 
 def _yaw(a):
@@ -65,9 +89,12 @@ class PositionsWindowDataset(Dataset):
                 for k in ("rot6d_a", "image_embed", "memory_pose", "memory_rot6d"):
                     sample.pop(k)
                 pos_rel = clip["positions"] - clip["positions"][:, :1]
+                sample["dir_joint_mask"] = _bone_mask(clip["ids"], clip["parents"], cfg.get("dir_bones") or ())
+                sample["spine_joint_mask"] = _bone_mask(clip["ids"], clip["parents"], SPINE_BONES)
                 self.clips.append({
                     "base": sample, "offsets": offsets, "parents": clip["parents"], "fold": clip["fold"],
                     "pos_scale": np.float32(np.abs(pos_rel).max()),   # meters per unit of sample["position"]
+                    "ids": clip["ids"],
                 })
         del embedder
         if not self.clips:
@@ -84,6 +111,19 @@ class PositionsWindowDataset(Dataset):
         # possible windows) instead of every non-overlapping window; null → all of them
         self.per_epoch = cfg.get("train_windows_per_epoch") if split_mode == "train" else None
         self.n_starts = [clip["base"]["F"] - window + 1 for clip in self.clips]
+        self.start_cum = None   # cumulative sampling weights over every (clip, start), data.lean_weight
+        lean_cfg = cfg.get("lean_weight") if self.per_epoch else None
+        if lean_cfg:
+            if not all(j in self.clips[0]["ids"] for j in LEAN_ENDS):
+                raise RuntimeError(f"data.lean_weight needs the joints {LEAN_ENDS}")
+            leans = np.concatenate([_window_leans(c["base"]["position"], c["ids"], window) for c in self.clips])
+            low, high, top = lean_cfg["from_deg"], lean_cfg["to_deg"], lean_cfg["max_weight"]
+            weights = 1.0 + (top - 1.0) * np.clip((leans - low) / (high - low), 0.0, 1.0)
+            self.start_cum = np.cumsum(weights)
+            self.clip_first = np.cumsum([0] + self.n_starts[:-1])   # flat index of each clip's first start
+            leaning = leans >= low
+            logger.info(f"[positions {split_mode}] lean_weight {lean_cfg}: windows leaning >= {low} deg: "
+                        f"{leaning.mean():.1%} of the starts, {weights[leaning].sum() / weights.sum():.1%} of the draws")
         frames = sum(c["base"]["F"] for c in self.clips)
         logger.info(f"[positions {split_mode}] {len(files)} file(s), {len(self.clips)} clip(s), {frames} frames "
                     f"(frame_stride {cfg.get('frame_stride', 1)}), {len(self.windows)} windows of {window}"
@@ -93,7 +133,12 @@ class PositionsWindowDataset(Dataset):
         return self.per_epoch or len(self.windows)
 
     def __getitem__(self, idx):
-        if self.per_epoch:
+        if self.per_epoch and self.start_cum is not None:
+            flat = min(int(np.searchsorted(self.start_cum, random.random() * self.start_cum[-1], side="right")),
+                       len(self.start_cum) - 1)
+            c = int(np.searchsorted(self.clip_first, flat, side="right")) - 1
+            s = flat - int(self.clip_first[c])
+        elif self.per_epoch:
             c = random.choices(range(len(self.clips)), weights=self.n_starts)[0]
             s = random.randint(0, self.n_starts[c] - 1)
         else:
@@ -136,4 +181,11 @@ def collate_positions(batch):
     for i, b in enumerate(batch):
         target[i, :, :b["J"]] = b["target_position"]
     out["target_position"] = torch.from_numpy(target)
+    # the bone masks, padded like the joint mask
+    J_max = out["joint_mask"].shape[1]
+    for key in ("dir_joint_mask", "spine_joint_mask"):
+        mask = np.zeros((len(batch), J_max), dtype=np.bool_)
+        for i, b in enumerate(batch):
+            mask[i, :b["J"]] = b[key][:J_max]
+        out[key] = torch.from_numpy(mask)
     return out

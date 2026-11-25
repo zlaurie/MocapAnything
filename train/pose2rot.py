@@ -19,7 +19,7 @@ from utils.common import set_seed
 from utils.rotation import bvh_forward, rot6d_to_fk_positions, rot6d_to_rotmat_tensor
 from utils.dist_utils import *
 from utils.loss import compute_rot_loss, get_loss_fn, masked_loss, rot6d_vel_loss, rot6d_acc_loss, angle_L1, angle_velocity_L1
-from utils.loss import compute_position_loss, fk_positions_cm, masked_mpjpe, masked_mpjve
+from utils.loss import compute_position_loss, fk_positions_cm, masked_mpjpe, masked_mpjve, bone_angle_deg
 from utils.train_utils import *
 from utils.config_utils import load_yaml_config, dump_yaml_config
 import argparse
@@ -100,11 +100,29 @@ def evaluate_position_metrics(model_out, batch):
     pred_rot6d = model_out["pred_rot6d"].float()
     pred_pos, target_pos = fk_positions_cm(pred_rot6d, batch)
     acc = pred_rot6d[:, 2:] - 2 * pred_rot6d[:, 1:-1] + pred_rot6d[:, :-2]
-    return {
+    metrics = {
         "mpjpe_cm": masked_mpjpe(pred_pos, target_pos, pos_mask),
         "mpjve_cm": masked_mpjve(pred_pos, target_pos, pos_mask),
         "rot_acc": masked_loss(acc, torch.zeros_like(acc), rot_mask, nn.L1Loss(reduction='none')),
     }
+    # bone direction errors (deg) vs the target: the spine chain, and the data.dir_bones
+    angle = bone_angle_deg(pred_pos, target_pos, batch["parent_a"])[..., None]
+    for name, key in (("spine_deg", "spine_joint_mask"), ("dir_deg", "dir_joint_mask")):
+        mask = joint_mask & batch[key].bool()
+        metrics[name] = masked_loss(angle, torch.zeros_like(angle), mask, nn.L1Loss(reduction='none')) if mask.any() else torch.tensor(0.0)
+    return metrics
+
+
+def ramped_weights(weight_cfg, epoch_progress):
+    """train.weight with the keys of train.weight.ramp.keys scaled from 0 to their value over the
+    first train.weight.ramp.epochs epochs (epoch_progress: epochs done, fractional): a new term at
+    full weight on a trained model can throw it off."""
+    ramp = weight_cfg.get("ramp") or {}
+    epochs = ramp.get("epochs", 0)
+    if not epochs:
+        return weight_cfg, 1.0
+    factor = min(1.0, epoch_progress / epochs)
+    return {**weight_cfg, **{k: weight_cfg[k] * factor for k in ramp.get("keys", ()) if k in weight_cfg}}, factor
 
 
 def run_evaluation(
@@ -119,7 +137,7 @@ def run_evaluation(
     model.eval()
     position_only = cfg["data"].get("source") == "positions"
     if position_only:
-        metric_sums = {"mpjpe_cm": 0.0, "mpjve_cm": 0.0, "rot_acc": 0.0}
+        metric_sums = {"mpjpe_cm": 0.0, "mpjve_cm": 0.0, "rot_acc": 0.0, "spine_deg": 0.0, "dir_deg": 0.0}
     else:
         metric_sums = {
             "rot_l1": 0.0,
@@ -420,12 +438,14 @@ def train_pose2rot(cfg):
             with torch.amp.autocast("cuda", dtype=torch.float16):
                 model_out = model(batch)
                 if position_only:
+                    weight_cfg, ramp_factor = ramped_weights(train_cfg["weight"], epoch + i / len(train_loader))
                     total_loss, loss_dict = compute_position_loss(
                         model_out=model_out,
                         batch=batch,
-                        weight_cfg=train_cfg["weight"],
+                        weight_cfg=weight_cfg,
                         pos_criterion=pos_fn,
                     )
+                    loss_dict["weight_ramp"] = torch.tensor(ramp_factor)
                 else:
                     total_loss, loss_dict = compute_rot_loss(
                         model_out=model_out,
@@ -452,7 +472,7 @@ def train_pose2rot(cfg):
             if writer is not None and global_step % 10 == 0:
                 for k, v in loss_dict.items():
                     if torch.is_tensor(v):
-                        if k in ["loss_rot", "loss_fk", "loss_root", "loss_pos"]:
+                        if k in ["loss_rot", "loss_fk", "loss_root", "loss_pos", "loss_dir"]:
                             writer.add_scalar(f"train_main/{k}", v.item(), global_step)
                         elif k in ["loss_vel", "loss_acc", "loss_pos_vel", "loss_rot_acc"]:
                             writer.add_scalar(f"train_temporal/{k}", v.item(), global_step)

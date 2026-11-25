@@ -322,10 +322,36 @@ def fk_positions_cm(pred_rot6d, batch):
     return pred_pos, target_pos
 
 
+def bone_vectors(pos, parents):
+    """[B, F, J, 3] vector from each joint's parent to the joint (parents [B, J]; root / padding: their
+    own position minus joint 0's, masked out by the callers)."""
+    B, Fr, J, _ = pos.shape
+    idx = parents.long().clamp(min=0)[:, None, :, None].expand(B, Fr, J, 3)
+    return pos - torch.gather(pos, 2, idx)
+
+
+def bone_direction_error(pred_pos, target_pos, parents, scale_cm):
+    """[B, F, J, 3] difference of the unit bone directions, FK - target, times scale_cm. The FK bone
+    lengths are the clip's (offsets), so this is the direction error only: about the angle in
+    radians times scale_cm, the same per degree for a short bone as for a long one (the position
+    loss counts a short bone's angle error by its small displacement)."""
+    unit = lambda v: torch.nn.functional.normalize(v.float(), dim=-1, eps=1e-6)
+    return scale_cm * (unit(bone_vectors(pred_pos, parents)) - unit(bone_vectors(target_pos, parents)))
+
+
+def bone_angle_deg(pred_pos, target_pos, parents):
+    """[B, F, J] angle (deg) between the FK and target bone directions (metric, not a loss)."""
+    unit = lambda v: torch.nn.functional.normalize(v.float(), dim=-1, eps=1e-6)
+    cos = (unit(bone_vectors(pred_pos, parents)) * unit(bone_vectors(target_pos, parents))).sum(-1)
+    return torch.rad2deg(torch.acos(cos.clamp(-1.0, 1.0)))
+
+
 def compute_position_loss(model_out, batch, weight_cfg, pos_criterion):
     """Position-only supervision (no ground-truth rotations): FK of the predicted rotations vs the input
     positions, in cm, plus their velocities; optional smoothness of the predicted rotations (rot_acc_wt:
-    second difference of rot6d towards 0, nothing else constrains twist)."""
+    second difference of rot6d towards 0, nothing else constrains twist); optional bone directions
+    (dir_wt: bone_direction_error on the joints of batch["dir_joint_mask"], data.dir_bones, L1, times
+    dir_scale_cm), so that an angle error counts as much on a short bone (the spine) as on a long one."""
     joint_mask = batch["joint_mask"].bool()
     pos_mask = joint_mask & (~batch["static_pos_joint_mask"].bool())
     rot_mask = joint_mask & (~batch["static_rot_joint_mask"].bool())
@@ -347,6 +373,14 @@ def compute_position_loss(model_out, batch, weight_cfg, pos_criterion):
         loss_rot_acc = masked_loss(acc, torch.zeros_like(acc), rot_mask, nn.L1Loss(reduction='none'))
         loss_dict["loss_rot_acc"] = loss_rot_acc
         total_loss = total_loss + weight_cfg["rot_acc_wt"] * loss_rot_acc
+
+    if weight_cfg.get("dir_wt", 0.0) > 0:
+        if "dir_joint_mask" not in batch:
+            raise RuntimeError("train.weight.dir_wt > 0 needs data.dir_bones (data/positions_dataset.py)")
+        err = bone_direction_error(pred_pos, target_pos, batch["parent_a"], weight_cfg.get("dir_scale_cm", 10.0))
+        loss_dir = masked_loss(err, torch.zeros_like(err), joint_mask & batch["dir_joint_mask"].bool(), nn.L1Loss(reduction='none'))
+        loss_dict["loss_dir"] = loss_dir
+        total_loss = total_loss + weight_cfg["dir_wt"] * loss_dir
 
     loss_dict["total_loss"] = total_loss
     return total_loss, loss_dict

@@ -1,0 +1,113 @@
+# Collarbone joints (datalab-skeleton's P2R_CLAVICLE = "model"): the layout's 29 / 30 between
+# Spine2 and the shoulders (data/positions_json.py CLAVICLE_IDS: positions from the neck,
+# shoulders and mid hip), the shoulders hang from them instead of from the neck. Without them the
+# neck had to carry both shoulders with the avatar's Neck -> Arm rest directions (shoulders behind
+# the neck, the tracking has them level with it), and the fit pushed the neck forward. A new
+# layout: the checkpoint (fine-tuned without them) relearns the shoulders, more epochs than the
+# direction-term run. Otherwise as train_pose2rot_positions_dir.yaml (direction term, rot_acc,
+# lean_weight), the collarbone bones added to data.dir_bones.
+# Train:    python -m train.pose2rot --config configs/train/train_pose2rot_positions_clavicle.yaml
+# Before:   python -m train.measure_position_terms --config configs/train/train_pose2rot_positions_clavicle.yaml
+#           (the terms on the starting weights with the new layout; the "solved" dir near 0)
+# See datalab-skeleton's src/pose2rot/FINETUNE.md, "Collarbone joints".
+name: Pose2Rot position-only fine-tuning
+
+runtime:
+  device: cuda
+  seed: 42
+  debug: false
+
+output:
+  checkpoint_root: ./checkpoints/pose2rot
+
+experiment:
+  exp: exp_pose2rot_positions_tennis_clavicle   # new folder: an earlier run's would be resumed (find_latest_ckpt)
+
+model:
+  target: models.v2.pose2rot.model.Pose2RotMemoryRestModel
+  params:   # released recipe — must match pretrain_ckpt exactly (load_pretrain_strict)
+    q_dim: 256
+    rest_layers: 4
+    pose_layers: 4
+    memory_layers: 4
+    decoder_layers: 8
+    num_heads: 8
+    joint_embed_dim: 768
+    temporal_window: 2
+    temporal_dropout: 0.1
+    decoder_cond_mode: add
+    pose_rest_film: true
+    memory_rest_film: true
+    decoder_rest_film: true
+    pose_use_graph: true
+    use_grad_checkpoint: false
+    decoder_use_cross_layers: 6
+    num_memory: -1   # conditions on a reference frame of the clip, no FPS memory bank
+
+train:
+  batch_size: 1
+  epochs: 15       # new joints: more than the direction-term run's 10
+  grad_accum_steps: 4
+  lr: 0.00002     # the first spine run's: the shoulders have to be relearned
+  max_ckpt: 15     # every epoch kept: they are compared afterwards (spine, neck, racket, head), not only on mpjpe
+  num_workers_train: 2
+  test_every: 1
+  pretrain_ckpt: ./checkpoints/p2r_spine_v2/pose2rot_ckpt_epoch10.pt   # the direction-term run's epoch 10 (= datalab-skeleton's pose2rot_v3.2.pt); set to its path on the VM
+
+  loss:
+    pos_loss_type: smooth_l1   # on cm: quadratic below 1 cm, linear above
+
+  weight:          # used with data.source: positions (rotation weights rot_wt / vel_wt / root_wt are ignored)
+    pos_wt: 1.0      # FK positions vs input positions
+    pos_vel_wt: 1.0  # their frame-to-frame velocities
+    rot_acc_wt: 5.0  # smoothness of the predicted rot6d (2nd difference); twist is not seen by the position losses.
+                     # First estimate (inference on 20 s of tennis): ~2% of the total; set from measure_position_terms
+    dir_wt: 1.0      # bone directions (utils/loss.bone_direction_error, data.dir_bones), L1, x dir_scale_cm.
+                     # First estimate: ~25% of the total; set from measure_position_terms (a fifth to a third)
+    dir_scale_cm: 10.0   # cm per unit of direction error (~ per radian): reads in cm next to loss_pos
+    ramp:            # these weights go from 0 to their value over the first epochs (train/pose2rot.ramped_weights)
+      keys: [dir_wt, rot_acc_wt]
+      epochs: 2
+
+  vis_every: 5
+  weight_decay: 0.0
+
+eval:
+  batch_size: 1
+  num_workers: 2
+
+data:
+  source: positions       # positions-only npz (data/positions_dataset.py) instead of the zoo / CMU BVH dataset
+  positions_glob: datasets/tennis_positions/*.npz   # one npz per track (preprocess/malt_to_positions.py); a list of globs works too
+  species: tennis         # name used in clip names
+  seq_len: 16             # as train_pose2rot_cmu.yaml (32 = released recipe, ran out of GPU memory with batch_size 4)
+  train_windows_per_epoch: 5000   # random train windows per epoch (≈ a CMU epoch: one window per clip); null → every window once
+  test_seq_len: 64        # test windows (batch size 1)
+  max_test_windows: 500   # test windows evenly spread over the test clips; null → all
+  test_fraction: 0.1      # last 10% of each track's time span = test set
+  frame_stride: 2         # 50 fps stream → 25 fps (the model's temporal attention works in frames); set the same data.frame_stride at inference
+  augment_yaw: true       # train: random rotation about the vertical axis
+  # same as inference (configs/inference/inference_pose2rot_full_json.yaml): the fine-tuned model expects the same rig
+  layout: body25
+  joint_ids: null
+  up_axis: z
+  min_frames: 16
+  static_leaves: true
+  drop_bad_frames: true
+  rig_bvh: zoo/characters_face_zplus/avatar/rest.bvh
+  rig_map: mixamo
+  spine_target: curved   # spine joints 31-33 (data/positions_json.py SPINE_IDS): straight input, loss on a curved spine; straight = no change
+  # bones of the direction term ("parent-child" json ids): spine chain, legs, collarbones, arms, neck -> head center.
+  # Not the hand points (25-28) nor the face (0, 15-18): short, noisy bones the division by the length
+  # would turn into large angles; nor the hip bones 8-9 / 8-12: the tracking and the rig's rest pose
+  # disagree on them (no pelvis rotation matches the tracked hips).
+  dir_bones: ["8-31", "31-32", "32-33", "33-1",
+              "9-10", "10-11", "12-13", "13-14",
+              "33-30", "30-2", "33-29", "29-5",
+              "2-3", "3-4", "5-6", "6-7",
+              "1-35"]
+  lean_weight:   # train windows drawn by their hips -> neck lean (max over the window, deg from vertical, any direction:
+                 # the ready stance already passes 10). Aim: ~40-50% of the draws leaning (measure_position_terms logs it)
+    from_deg: 20   # weight 1 below (10: 70% of the draws leaning on the tennis data)
+    to_deg: 40     # max_weight from here on, linear between
+    max_weight: 4

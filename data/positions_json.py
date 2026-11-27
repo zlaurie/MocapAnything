@@ -47,6 +47,10 @@ from preprocess.build_species_info import auto_clean, create_topology_edge_relat
 # 31-33 (spine bones, the avatar's ids): not tracked, computed from the hips and the neck (SPINE_IDS,
 # track_clips; datalab-skeleton's data.spine = "pre"). Dropped with joint_ids that lacks them (the
 # neck then hangs from the hips, as before).
+# 29 / 30 (collarbones, the avatar's ids LeftShoulder / RightShoulder): not tracked, computed from
+# the neck, shoulders and mid hip (CLAVICLE_IDS, track_clips; datalab-skeleton's P2R_CLAVICLE =
+# "model"); the shoulders hang from Spine2 through them, as in the avatar. Dropped with joint_ids
+# that lacks them: the shoulders then hang from the neck (DROPPED_PARENT).
 BODY25_LAYOUT = [
     ("8", "Hips", None, None),
     ("9", "RightUpLeg", "8", (-0.97, -0.15, 0.2)), ("10", "RightLeg", "9", (0, -1, 0), (0, 0, -1)),
@@ -55,9 +59,11 @@ BODY25_LAYOUT = [
     ("14", "LeftFoot", "13", (0, -1, -0.1)), ("19", "LeftToeBase", "14", (0.2, -0.35, 0.9)),
     ("31", "Spine", "8", (0, 0.99, 0.12)), ("32", "Spine1", "31", (0, 1, 0.01)), ("33", "Spine2", "32", (0, 0.99, 0.16)),
     ("1", "Neck", "33", (0, 1, -0.05)),
-    ("2", "RightArm", "1", (-0.91, -0.38, -0.15)), ("3", "RightForeArm", "2", (-1, 0, 0), (0, 0, 1)), ("4", "RightHand", "3", (-1, 0, 0)),
+    ("30", "RightShoulder", "33", (-0.46, 0.76, -0.45)),
+    ("2", "RightArm", "30", (-0.97, 0.24, -0.04)), ("3", "RightForeArm", "2", (-1, 0, 0), (0, 0, 1)), ("4", "RightHand", "3", (-1, 0, 0)),
     ("27", "RightHandIndex1", "4", (-0.82, 0, 0.57)), ("28", "RightHandPinky1", "4", (-0.95, 0, -0.33)),
-    ("5", "LeftArm", "1", (0.91, -0.38, -0.15)), ("6", "LeftForeArm", "5", (1, 0, 0), (0, 0, 1)), ("7", "LeftHand", "6", (1, 0, 0)),
+    ("29", "LeftShoulder", "33", (0.46, 0.76, -0.45)),
+    ("5", "LeftArm", "29", (0.97, 0.24, -0.04)), ("6", "LeftForeArm", "5", (1, 0, 0), (0, 0, 1)), ("7", "LeftHand", "6", (1, 0, 0)),
     ("25", "LeftHandIndex1", "7", (0.82, 0, 0.57)), ("26", "LeftHandPinky1", "7", (0.95, 0, -0.33)),
     ("35", "Head", "1", (0, 0.98, 0.2)),
     ("0", "Nose", "35", (0, -0.14, 0.99)),
@@ -84,6 +90,24 @@ DERIVED_JOINTS = {"35": ("17", "18")}
 # The rig's rest offsets are the layout's directions on the rig (_layout_on_rig: data.rig_bvh needed).
 SPINE_IDS = ("31", "32", "33")
 SPINE_SOURCES = ("8", "1")            # mid hip, neck
+# Collarbone joints, never tracked (datalab-skeleton's P2R_CLAVICLE = "model"; its pre-GPU process
+# processes/p_pose2rot_pre/clavicle.py computes the same input at inference): each base at the
+# rig's rest offset Neck -> collarbone, placed in the tracked torso's frame (up: mid hip -> neck;
+# left: the shoulders' line made perpendicular to up; forward = left x up) and scaled by the
+# player's hips -> neck over the rig's. The collarbone (base -> tracked shoulder) carries the
+# shrugs and the shoulders rolling forward. Input = target (the loss sees the same points). The
+# json neck is the tracker's neck point (NECK_POINT): the offsets are from it, the scale its hips -> neck.
+CLAVICLE_SHOULDERS = {"30": "2", "29": "5"}   # collarbone json id -> the tracked shoulder at its end
+CLAVICLE_IDS = tuple(CLAVICLE_SHOULDERS)
+CLAVICLE_SOURCES = ("8", "1", "2", "5")   # mid hip, neck, right / left shoulder
+# Parent of a joint whose layout parent is dropped, instead of the nearest kept ancestor: without
+# the collarbones the shoulders hang from the neck (as before them), not from Spine2 / the hips.
+DROPPED_PARENT = {"2": "1", "5": "1"}
+# With the collarbone joints, the json neck (1) is the tracker's neck point, below and behind the
+# rig's Neck joint (relative to the shoulders): (up, forward) as shares of the rig's hips -> neck
+# length. With it on the Neck joint, the bases came out too low and the collarbones raised (the
+# avatar's shoulders shrugged). As datalab-skeleton's src/pose2rot/layout/clavicle.py NECK_POINT.
+NECK_POINT = (-0.050, -0.042)
 SPINE_FACING = ("9", "12")            # right / left hip (curved target)
 # Forward lean (deg, from the rest pose) of the pelvis and of each spine bone vs the observed
 # hips -> neck lean "torso" (deg, in the hips' facing plane), piecewise linear; rows: pelvis,
@@ -113,6 +137,7 @@ MIXAMO_MAP = {
     "12": ("LeftUpLeg", "LeftUpLeg"), "13": ("LeftLeg", "LeftLeg"), "14": ("LeftFoot", "LeftFoot"), "19": (None, "LeftToe_End"),
     "31": ("Spine", "Spine"), "32": ("Spine1", "Spine1"), "33": ("Spine2", "Spine2"),
     "1": (None, "Neck"),   # the spine joints own Spine2 now; the avatar's neck stays at rest on it
+    "30": ("RightShoulder", "RightShoulder"), "29": ("LeftShoulder", "LeftShoulder"),
     "2": ("RightArm", "RightArm"), "3": ("RightForeArm", "RightForeArm"), "4": ("RightHand", "RightHand"),
     "5": ("LeftArm", "LeftArm"), "6": ("LeftForeArm", "LeftForeArm"), "7": ("LeftHand", "LeftHand"),
     "35": ("Head", None),
@@ -167,6 +192,27 @@ def _spine_rest(layout):
     layout's directions of 31, 32, 33 and 1 after _layout_on_rig."""
     d = {jid: d for jid, _, _, d, _ in layout}
     return np.array([d[jid] for jid in (*SPINE_IDS, "1")], dtype=np.float64)
+
+
+def clavicle_points(hips, neck, right_shoulder, left_shoulder, layout):
+    """{collarbone json id: [N,3]} base points (any right-handed axes, those of the inputs [N,3]):
+    the rig's rest offset Neck -> collarbone in the tracked torso's frame, scaled by hips -> neck
+    over the rig's. The rig's offsets are the layout's directions after _layout_on_rig."""
+    d = {jid: np.asarray(dd, dtype=np.float64) for jid, _, _, dd, _ in layout}
+    rig_torso = np.linalg.norm(_spine_rest(layout).sum(0))   # the rig's hips -> neck
+    torso = neck - hips
+    norm = np.linalg.norm(torso, axis=-1, keepdims=True)
+    up = torso / norm
+    left = left_shoulder - right_shoulder
+    left = left - np.sum(left * up, -1, keepdims=True) * up
+    left = left / np.linalg.norm(left, axis=-1, keepdims=True)
+    forward = np.cross(left, up)
+    scale = norm / rig_torso
+    out = {}
+    for jid in CLAVICLE_IDS:
+        x, y, z = d[jid] - d["1"]   # json neck -> collarbone = (Spine2 -> collarbone) - (Spine2 -> json neck): (left, up, forward)
+        out[jid] = neck + scale * (x * left + y * up + z * forward)
+    return out
 
 
 def spine_straight(hips, neck, rest):
@@ -243,24 +289,37 @@ def _swing(a, b):
     return np.eye(3) + K + K @ K / max(1.0 + c, 1e-9)
 
 
+def _json_neck_position(rig):
+    """[3] the json neck's rest position with the collarbone joints: the rig's Neck joint moved by
+    NECK_POINT (as datalab-skeleton's layout.clavicle.get_json_neck_position)."""
+    neck = rig["rest"][rig["idx"][rig["map"]["1"][1]]]
+    torso = np.linalg.norm(neck - rig["rest"][rig["idx"][rig["map"]["8"][1]]])
+    up, forward = NECK_POINT
+    return neck + torso * np.array([0.0, up, forward])
+
+
 def _layout_on_rig(layout, rig):
     """Rest directions taken from the rig wherever both ends of the bone are rig joints; the
     others (hand points, head center, face points: no rig joint) keep their layout direction
     turned like their parent bone was (layout -> rig), so e.g. the hand points follow the rig's
     hand. As datalab-skeleton's src/pose2rot/rig.py, RigRest.rest_dirs_on_rig, whose inference
-    gives the model these directions."""
+    gives the model these directions. With the collarbone joints the json neck sits at
+    _json_neck_position, not at the rig's Neck joint."""
     pos = {jid: rig["map"].get(jid, (None, None))[1] for jid, *_ in layout}
+    clavicles = set(CLAVICLE_IDS) <= set(pos)
+    neck = _json_neck_position(rig) if clavicles else None
+    at = lambda jid: neck if jid == "1" and clavicles else rig["rest"][rig["idx"][pos[jid]]]
     turn = {}   # json id -> rotation of its bone, layout -> rig (parents before children)
     out = []
     for jid, name, par, d, f in layout:
         if par is None:
             turn[jid] = np.eye(3)
         elif pos[jid] and pos.get(par):
-            rig_d = rig["rest"][rig["idx"][pos[jid]]] - rig["rest"][rig["idx"][pos[par]]]
+            rig_d = at(jid) - at(par)
             # the neck's layout direction is the hips -> neck one: with the spine joints between
             # them, its turn (carried by the head center and the face) stays the hips -> neck line's,
             # as without them (datalab-skeleton's src/pose2rot/rest.py, data.spine = "pre")
-            to = rig["rest"][rig["idx"][pos[jid]]] - rig["rest"][rig["idx"][pos["8"]]] if jid == "1" and par in SPINE_IDS else rig_d
+            to = at(jid) - at("8") if jid == "1" and par in SPINE_IDS else rig_d
             turn[jid] = _swing(d, to)
             d = tuple(rig_d)
         else:
@@ -462,6 +521,25 @@ def track_clips(ts, ids, P, cfg, layout, tag=""):
             raise ValueError(f"data.spine_target must be 'straight' or 'curved', got {spine_target!r}")
         logger.info(f"[json] spine joints {list(SPINE_IDS)} on the hips -> neck line, target {spine_target}")
 
+    # collarbone joints (CLAVICLE_IDS): from the neck, shoulders and mid hip (NaN where one is missing)
+    if set(CLAVICLE_IDS) <= layout_ids and all(jid in col for jid in CLAVICLE_SOURCES):
+        if not cfg.get("rig_bvh"):
+            raise RuntimeError("collarbone joints in the layout: data.rig_bvh is needed (their rest offsets)")
+        if not set(SPINE_IDS) <= set(col):
+            raise RuntimeError("collarbone joints in the layout need the spine joints (they hang from Spine2)")
+        points = clavicle_points(*(P[:, col[jid]] for jid in CLAVICLE_SOURCES), layout)
+        for jid in CLAVICLE_IDS:
+            if jid not in col:
+                col[jid] = len(ids)
+                ids = ids + [jid]
+                P = np.concatenate([P, np.full_like(P[:, :1], np.nan)], axis=1)
+                if T is not None:
+                    T = np.concatenate([T, np.full_like(T[:, :1], np.nan)], axis=1)
+            P[:, col[jid]] = points[jid]
+            if T is not None:
+                T[:, col[jid]] = points[jid]
+        logger.info(f"[json] collarbone joints {list(CLAVICLE_IDS)} from the neck, shoulders and mid hip")
+
     # keep layout joints present in every frame; re-parent across dropped joints
     present = {jid for jid in ids if np.isfinite(P[:, col[jid]]).all()}
     joint_ids = cfg.get("joint_ids")   # sport name or list of ids: other joints are dropped like missing ones
@@ -477,6 +555,8 @@ def track_clips(ts, ids, P, cfg, layout, tag=""):
 
     def kept_parent(jid):
         p = by_id[jid][1]
+        if p is not None and p not in kept and DROPPED_PARENT.get(jid) in kept:
+            p = DROPPED_PARENT[jid]
         while p is not None and p not in kept:
             p = by_id[p][1]
         return p

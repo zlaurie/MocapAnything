@@ -86,7 +86,8 @@ DERIVED_JOINTS = {"35": ("17", "18")}
 #     bent bone by bone with SPINE_LEAN (forward lean of each bone from the observed hips -> neck
 #     lean), then rotated and scaled about the mid hip so that it ends on the observed neck. The
 #     model sees a straight back and learns to output a curved one. "straight" (default): the
-#     target is the input.
+#     target is the input. "ik_fit": every joint's target fitted offline on the clip's skeleton
+#     (data/ik_fit.py, train/fit_targets.py; the dataset reads the cache).
 # The rig's rest offsets are the layout's directions on the rig (_layout_on_rig: data.rig_bvh needed).
 SPINE_IDS = ("31", "32", "33")
 SPINE_SOURCES = ("8", "1")            # mid hip, neck
@@ -108,6 +109,21 @@ DROPPED_PARENT = {"2": "1", "5": "1"}
 # length. With it on the Neck joint, the bases came out too low and the collarbones raised (the
 # avatar's shoulders shrugged). As datalab-skeleton's src/pose2rot/layout/clavicle.py NECK_POINT.
 NECK_POINT = (-0.050, -0.042)
+# data.reshape (datalab-skeleton's gbl.config["P2R_RESHAPE"], its FINETUNE.md "Body-shape
+# mismatch", option E; needs the spine and collarbone joints): the tracking's rigid parts reshaped
+# from the tracking's T-pose to the rig's, input and target, so the model has no shape difference to
+# make up. The tracking's T-pose: the spine straight (spine_straight), the collarbones on the
+# straight Spine2 -> shoulder line at the rig's share (clavicle_line_points), the shoulders around
+# the neck and the hips around the mid hip as measured on the tracking (below), the rest the rig's.
+# Each part's joint gets the rig's T-pose position minus the tracking's (reshape_offsets), in the
+# part's frame, turned with it every frame (reshape). As datalab-skeleton's
+# src/pose2rot/layout/tpose.py and processes/p_pose2rot_pre/reshape.py, the same values.
+# The tracking's shoulders around its neck and hips around its mid hip, upright: (up, forward,
+# half width), shares of mid hip -> neck, left / right averaged (medians on tennis).
+TRACKED_SHOULDERS = (-0.079, -0.006, 0.2925)
+TRACKED_HIPS = (0.043, -0.0025, 0.137)
+SHOULDER_SIDES = {"2": -1.0, "5": 1.0}   # tracked shoulder -> its side along left
+HIP_SIDES = {"9": -1.0, "12": 1.0}       # tracked hip -> its side along left
 SPINE_FACING = ("9", "12")            # right / left hip (curved target)
 # Forward lean (deg, from the rest pose) of the pelvis and of each spine bone vs the observed
 # hips -> neck lean "torso" (deg, in the hips' facing plane), piecewise linear; rows: pelvis,
@@ -215,6 +231,140 @@ def clavicle_points(hips, neck, right_shoulder, left_shoulder, layout):
     return out
 
 
+def _layout_rest(layout):
+    """{json id: [3]} the layout's rest positions (y-up, root at 0): its directions after
+    _layout_on_rig are the rig's offsets wherever both ends are rig joints (the json neck at the
+    tracker's neck point with the collarbone joints)."""
+    out = {}
+    for jid, _, par, d, _ in layout:
+        out[jid] = np.zeros(3) if par is None else out[par] + np.asarray(d, dtype=np.float64)
+    return out
+
+
+def _part_frame(up, side):
+    """[N,3,3] rows (left, up, forward): side [N,3] made perpendicular to up [N,3], forward = left
+    x up (the rig's axes: left +X, up +Y, forward +Z)."""
+    left = side - np.sum(side * up, -1, keepdims=True) * up
+    left = left / np.linalg.norm(left, axis=-1, keepdims=True)
+    return np.stack([left, up, np.cross(left, up)], axis=1)
+
+
+def clavicle_line_shares(layout):
+    """{collarbone json id: share of the Spine2 -> shoulder line at the collarbone}: the rig's
+    T-pose distances Spine2 -> collarbone over Spine2 -> shoulder."""
+    rest = _layout_rest(layout)
+    return {jid: float(np.linalg.norm(rest[jid] - rest["33"]) / np.linalg.norm(rest[shoulder] - rest["33"]))
+            for jid, shoulder in CLAVICLE_SHOULDERS.items()}
+
+
+def clavicle_line_points(spine2, right_shoulder, left_shoulder, layout):
+    """{collarbone json id: [N,3]} (data.reshape): on the straight Spine2 -> tracked shoulder line
+    at the rig's share (any axes, those of the inputs)."""
+    shoulders = {"2": right_shoulder, "5": left_shoulder}
+    return {jid: spine2 + share * (shoulders[CLAVICLE_SHOULDERS[jid]] - spine2)
+            for jid, share in clavicle_line_shares(layout).items()}
+
+
+def reshape_offsets(layout):
+    """{json id: [3] (left, up, forward)} what the reshaping adds to each rigid part's joint, in its
+    part's frame, shares of mid hip -> neck: the rig's T-pose position minus the tracking's, the
+    hips around the mid hip, the shoulders, collarbones and spine joints around the neck."""
+    rest = _layout_rest(layout)
+
+    # step 1: the rig's T-pose frame (up along mid hip -> json neck, left +X made perpendicular)
+    length = np.linalg.norm(rest["1"] - rest["8"])
+    up = (rest["1"] - rest["8"]) / length
+    axes = _part_frame(up[None], np.array([[1.0, 0.0, 0.0]]))[0]
+    local = lambda vector: axes @ vector / length
+
+    # step 2: hips and shoulders: the rig's minus the tracking's measured ones
+    offsets = {}
+    for sides, (height, ahead, half_width), origin in ((HIP_SIDES, TRACKED_HIPS, "8"), (SHOULDER_SIDES, TRACKED_SHOULDERS, "1")):
+        for jid, side in sides.items():
+            offsets[jid] = local(rest[jid] - rest[origin]) - np.array([side * half_width, height, ahead])
+
+    # step 3: collarbones: the rig's minus the tracking's on its straight Spine2 -> shoulder line.
+    # The line starts at the straight line's Spine2, not the reshaped one: reshape moves Spine2 by a
+    # constant in the same chest frame, which would only shift the line point by a constant there,
+    # cancelled by the offset: the same collarbone either way
+    height, ahead, half_width = TRACKED_SHOULDERS
+    lengths = np.linalg.norm(_spine_rest(layout), axis=-1)
+    shares = np.cumsum(lengths)[:-1] / lengths.sum()
+    spine2 = np.array([0.0, shares[-1] - 1.0, 0.0])   # on the straight line, from the neck
+    for jid, share in clavicle_line_shares(layout).items():
+        tracked_shoulder = np.array([SHOULDER_SIDES[CLAVICLE_SHOULDERS[jid]] * half_width, height, ahead])
+        offsets[jid] = local(rest[jid] - rest["1"]) - (spine2 + share * (tracked_shoulder - spine2))
+
+    # step 4: spine joints: the rig's minus their point on the straight mid hip -> neck line (the rest
+    # curve, resized with the torso: the neck stays the tracked one)
+    for jid, share in zip(SPINE_IDS, shares):
+        offsets[jid] = local(rest[jid] - (rest["8"] + share * (rest["1"] - rest["8"])))
+    return offsets
+
+
+def reshape(points, layout):
+    """{json id: [N,3]} (any right-handed axes, z-up court or y-up) -> the same, reshaped
+    (data.reshape): each rigid part's joint moved by its offset (reshape_offsets) in its part's
+    frame, scaled by mid hip -> neck: the hips (pelvis frame: left along the hips' line) with the
+    legs below, the shoulders (chest frame: left along the shoulders' line) with the arms, the
+    collarbones and the spine joints (chest frame) alone, the spine from the straight line onto the
+    rig's rest curve (the spine bones measured on the input then have the curve's lengths: the
+    spine target's, datalab-skeleton's FINETUNE.md "Spine bone lengths vs the curved target").
+    Frames from the joints before any move; no move where one of them is missing (NaN). The mid
+    hip, neck, head and face don't move."""
+    point = lambda jid: np.asarray(points[jid], dtype=np.float64)
+    torso = point("1") - point("8")
+    length = np.linalg.norm(torso, axis=-1, keepdims=True)
+    up = torso / length
+    chest = _part_frame(up, point("5") - point("2"))
+    pelvis = _part_frame(up, point("12") - point("9"))
+    children = {}
+    for jid, _, par, _, _ in layout:
+        children.setdefault(par, []).append(jid)
+    below = lambda jid: [joint for child in children.get(jid, []) for joint in (child, *below(child))]
+    out = dict(points)
+    for jid, offset in reshape_offsets(layout).items():
+        frame = pelvis if jid in HIP_SIDES else chest
+        move = length * np.einsum("nij,i->nj", frame, offset)
+        move = np.where(np.isfinite(move).all(-1, keepdims=True), move, 0.0)
+        for joint in [jid] + ([] if jid in CLAVICLE_IDS or jid in SPINE_IDS else below(jid)):
+            if joint in out:
+                out[joint] = np.asarray(out[joint], dtype=np.float64) + move
+    return out
+
+
+def clavicle_targets(spine2, neck, right_shoulder, left_shoulder, layout, lengths):
+    """{collarbone json id: [N,3]} target collarbone joints (data.reshape; any right-handed axes):
+    carried by the target's Spine2 with no turn of their own, at the rig's T-pose direction in
+    Spine2's frame (up along Spine2 -> neck, left along the shoulders' line made perpendicular),
+    at the input's Spine2 -> collarbone lengths {json id: length} (the bone lengths are measured on
+    the input, build_sample: the target stays reachable)."""
+    rest = _layout_rest(layout)
+    rest_up = (rest["1"] - rest["33"]) / np.linalg.norm(rest["1"] - rest["33"])
+    rest_axes = _part_frame(rest_up[None], np.array([[1.0, 0.0, 0.0]]))[0]
+    up = (neck - spine2) / np.linalg.norm(neck - spine2, axis=-1, keepdims=True)
+    axes = _part_frame(up, left_shoulder - right_shoulder)
+    out = {}
+    for jid in CLAVICLE_IDS:
+        direction = rest_axes @ ((rest[jid] - rest["33"]) / np.linalg.norm(rest[jid] - rest["33"]))
+        out[jid] = spine2 + lengths[jid] * np.einsum("nij,i->nj", axes, direction)
+    return out
+
+
+def upright_frames(torso, cfg):
+    """[N] bool: the frames whose torso [N,3] (mid hip -> neck, y-up) is within
+    data.length_upright_deg of vertical, where the bone lengths are measured with data.reshape (the
+    tracked torso shortens on leans, the back curving: an all-frames median gives a spine too short
+    for the spine target upright; datalab-skeleton's p_pose2rot_gpu/stream.py does the same). Every
+    frame without data.reshape, without the option, or when fewer than data.min_frames are upright."""
+    every = np.ones(len(torso), dtype=bool)
+    degrees = cfg.get("length_upright_deg") or 0
+    if not cfg.get("reshape") or not degrees:
+        return every
+    upright = torso[:, 1] >= np.cos(np.radians(degrees)) * np.linalg.norm(torso, axis=-1)
+    return upright if upright.sum() >= cfg.get("min_frames", 16) else every
+
+
 def spine_straight(hips, neck, rest):
     """Input spine joints [3][N,3] (y-up): on the mid hip -> neck line at the rest bone shares."""
     lengths = np.linalg.norm(rest, axis=-1)
@@ -222,26 +372,99 @@ def spine_straight(hips, neck, rest):
     return [hips + share * (neck - hips) for share in shares]
 
 
-def spine_curved(hips, neck, right_hip, left_hip, rest):
-    """Target spine joints [3][N,3] (y-up): the rest chain on the hips' facing, bent by SPINE_LEAN,
-    fitted onto the neck (smallest rotation + uniform scale about the mid hip)."""
+def _hips_facing(right_hip, left_hip):
+    """(side [N,3], facing [N,3,3]) the hips' left, horizontal, and the rest frame -> the hips'
+    facing (rest: left +X, up +Y, forward +Z)."""
     up = np.array([0.0, 1.0, 0.0])
-    side = left_hip - right_hip                      # the hips' left, horizontal
+    side = left_hip - right_hip
     side[:, 1] = 0
     norm = np.linalg.norm(side, axis=-1, keepdims=True)
     side = np.where(norm > 1e-6, side / np.maximum(norm, 1e-12), [1.0, 0.0, 0.0])
-    forward = np.cross(side, up)                     # rest: left +X, up +Y, forward +Z
-    facing = np.stack([side, np.broadcast_to(up, side.shape), forward], axis=-1)   # rest frame -> facing
-    torso = neck - hips
-    torso_lean = np.degrees(np.arctan2(np.sum(torso * forward, -1), torso[:, 1]))
+    forward = np.cross(side, up)
+    return side, np.stack([side, np.broadcast_to(up, side.shape), forward], axis=-1)
+
+
+def _bent_chain(hips, side, facing, offsets, torso_lean):
+    """[4][N,3] the chain mid hip -> Spine -> Spine1 -> Spine2 -> neck from the rest offsets [4,3],
+    each bone leant forward by SPINE_LEAN at the torso leans [N] (deg), on the hips' facing."""
     point, chain = hips, []
-    for offset, row in zip(rest, SPINE_LEAN["lean"]):   # about the left axis: up tilts forward
+    for offset, row in zip(offsets, SPINE_LEAN["lean"]):   # about the left axis: up tilts forward
         lean = _axis_angles(side, np.radians(np.interp(torso_lean, SPINE_LEAN["torso"], row)))
         point = point + np.einsum("nij,j->ni", lean @ facing, offset)
         chain.append(point)
-    end = chain[-1] - hips
+    return chain
+
+
+def _fit_on_neck(hips, neck, chain):
+    """[3][N,3] the chain's spine joints turned about the mid hip (smallest rotation) so its top
+    points at the neck, and scaled so it lands on it (1 when it already spans mid hip -> neck)."""
+    torso, end = neck - hips, chain[-1] - hips
     fit = _swings(end, torso) * (np.linalg.norm(torso, axis=-1) / np.linalg.norm(end, axis=-1))[:, None, None]
     return [hips + np.einsum("nij,nj->ni", fit, p - hips) for p in chain[:-1]]
+
+
+def spine_curved(hips, neck, right_hip, left_hip, rest):
+    """Target spine joints [3][N,3] (y-up): the rest chain on the hips' facing, bent by SPINE_LEAN,
+    fitted onto the neck (smallest rotation + uniform scale about the mid hip)."""
+    side, facing = _hips_facing(right_hip, left_hip)
+    torso = neck - hips
+    torso_lean = np.degrees(np.arctan2(np.sum(torso * facing[..., 2], -1), torso[:, 1]))
+    return _fit_on_neck(hips, neck, _bent_chain(hips, side, facing, rest, torso_lean))
+
+
+SPINE_CURVE_MAX = 3.0   # spine_fixed: the largest curve factor (beyond: out of reach, resized)
+
+
+def _chain_span(lengths, angles, factor):
+    """[N] the span of a planar chain of bones [K] lengths at angles [N,K] (rad) from its chord
+    line, the angles times factor [N]."""
+    scaled = angles * factor[:, None]
+    return np.hypot(np.sum(lengths * np.cos(scaled), -1), np.sum(lengths * np.sin(scaled), -1))
+
+
+def spine_fixed(hips, neck, right_hip, left_hip, rest, lengths):
+    """(target spine joints [3][N,3] (y-up), curve factors [N], [N] bool frames out of reach) with
+    data.reshape: the rest chain at the clip's bone lengths [4] (mid hip -> Spine -> Spine1 ->
+    Spine2 -> neck, build_sample's: the input's spine on the rest curve, upright frames), not
+    resized. Bent by SPINE_LEAN at the torso's lean (as spine_curved), then its curve scaled so it
+    spans exactly the tracked mid hip -> neck: each bone's angle to the chain's chord line times
+    one factor (above 1: the tracked torso shorter, more curve; below 1: longer, 0: straight), so
+    the table sets the curve's shape and the tracked shortening its amount; then turned onto the
+    neck. The span shortens as the factor grows (the bones' angles stay well below 90°): bisection.
+    Out of reach: longer than the bones' total (the straight chain, stretched) or shorter than
+    SPINE_CURVE_MAX's chain (that chain, resized): spine_curved's fit. datalab-skeleton's
+    FINETUNE.md "Spine bone lengths vs the curved target"."""
+    offsets = rest / np.linalg.norm(rest, axis=-1, keepdims=True) * np.asarray(lengths, dtype=np.float64)[:, None]
+
+    # step 1: the table's chain at the torso's lean, as spine_curved
+    side, facing = _hips_facing(right_hip, left_hip)
+    torso = neck - hips
+    torso_lean = np.degrees(np.arctan2(np.sum(torso * facing[..., 2], -1), torso[:, 1]))
+    chain = _bent_chain(hips, side, facing, offsets, torso_lean)
+
+    # step 2: its bones' angles to its chord line, in its plane (the bends are about the hips' left)
+    bones = np.stack([b - a for a, b in zip([hips] + chain[:-1], chain)], axis=1)   # [N,4,3]
+    along = (chain[-1] - hips) / np.linalg.norm(chain[-1] - hips, axis=-1, keepdims=True)
+    across = np.cross(side, along)
+    angles = np.arctan2(np.einsum("nkj,nj->nk", bones, across), np.einsum("nkj,nj->nk", bones, along))
+
+    # step 3: the factor whose span is the tracked distance (bisection; clamped out of reach)
+    distance = np.linalg.norm(torso, axis=-1)
+    bone_lengths = np.linalg.norm(offsets, axis=-1)
+    low, high = np.zeros(len(distance)), np.full(len(distance), SPINE_CURVE_MAX)
+    for _ in range(40):
+        middle = 0.5 * (low + high)
+        longer = _chain_span(bone_lengths, angles, middle) > distance   # still too long: more curve
+        low, high = np.where(longer, middle, low), np.where(longer, high, middle)
+    factor = 0.5 * (low + high)
+    most_curved = _chain_span(bone_lengths, angles, np.full(len(distance), SPINE_CURVE_MAX))
+    out_of_reach = (distance > bone_lengths.sum()) | (distance < most_curved)
+
+    # step 4: the chain with its scaled angles, from the mid hip, turned onto the neck
+    scaled = angles * factor[:, None]
+    steps = bone_lengths[:, None] * (np.cos(scaled)[..., None] * along[:, None] + np.sin(scaled)[..., None] * across[:, None])
+    joints = hips[:, None] + np.cumsum(steps, axis=1)   # [N,4,3] Spine, Spine1, Spine2, neck
+    return _fit_on_neck(hips, neck, [joints[:, k] for k in range(4)]), factor, out_of_reach
 
 
 def _yaw_to_face_z(P, names, frame):
@@ -517,8 +740,8 @@ def track_clips(ts, ids, P, cfg, layout, tag=""):
                 points = _from_y_up(points, up_axis)
                 ok = np.isfinite(points).all(-1)
                 T[ok, col[jid]] = points[ok]
-        elif spine_target not in ("straight", "curved"):
-            raise ValueError(f"data.spine_target must be 'straight' or 'curved', got {spine_target!r}")
+        elif spine_target not in ("straight", "curved", "ik_fit"):   # ik_fit: the targets from the cache (data/ik_fit.py)
+            raise ValueError(f"data.spine_target must be 'straight', 'curved' or 'ik_fit', got {spine_target!r}")
         logger.info(f"[json] spine joints {list(SPINE_IDS)} on the hips -> neck line, target {spine_target}")
 
     # collarbone joints (CLAVICLE_IDS): from the neck, shoulders and mid hip (NaN where one is missing)
@@ -527,7 +750,10 @@ def track_clips(ts, ids, P, cfg, layout, tag=""):
             raise RuntimeError("collarbone joints in the layout: data.rig_bvh is needed (their rest offsets)")
         if not set(SPINE_IDS) <= set(col):
             raise RuntimeError("collarbone joints in the layout need the spine joints (they hang from Spine2)")
-        points = clavicle_points(*(P[:, col[jid]] for jid in CLAVICLE_SOURCES), layout)
+        if cfg.get("reshape"):   # on the straight Spine2 -> shoulder line, reshaped below
+            points = clavicle_line_points(P[:, col["33"]], P[:, col["2"]], P[:, col["5"]], layout)
+        else:
+            points = clavicle_points(*(P[:, col[jid]] for jid in CLAVICLE_SOURCES), layout)
         for jid in CLAVICLE_IDS:
             if jid not in col:
                 col[jid] = len(ids)
@@ -539,6 +765,20 @@ def track_clips(ts, ids, P, cfg, layout, tag=""):
             if T is not None:
                 T[:, col[jid]] = points[jid]
         logger.info(f"[json] collarbone joints {list(CLAVICLE_IDS)} from the neck, shoulders and mid hip")
+
+    # data.reshape: the input reshaped to the rig's shape; the target is the reshaped input except
+    # the spine joints (curved) and the collarbone joints (carried by the target's Spine2), both
+    # built per clip in build_sample (they need the clip's bone lengths): here the reshaped input
+    if cfg.get("reshape"):
+        needed = ("8", "1", *HIP_SIDES, *SHOULDER_SIDES, *SPINE_IDS, *CLAVICLE_IDS)
+        if not (set(SPINE_IDS) | set(CLAVICLE_IDS)) <= layout_ids or not all(jid in col for jid in needed):
+            raise RuntimeError(f"data.reshape needs the spine and collarbone joints and {list(needed)}")
+        reshaped = reshape({jid: P[:, k] for jid, k in col.items()}, layout)
+        for jid, k in col.items():
+            P[:, k] = reshaped[jid]
+        T = P.copy()
+        logger.info("[json] reshaped to the rig's shape (hips, shoulders, collarbones, spine); spine and "
+                    "collarbone targets per clip (build_sample)")
 
     # keep layout joints present in every frame; re-parent across dropped joints
     present = {jid for jid in ids if np.isfinite(P[:, col[jid]]).all()}
@@ -593,11 +833,46 @@ def track_clips(ts, ids, P, cfg, layout, tag=""):
             #"positions": clip_P,
             "positions": P[run],
             "targets": None if T is None else T[run],   # the loss's target positions (curved spine), None: the positions
+            "layout": layout,   # data.reshape: build_sample's spine and collarbone targets (the rig's rest)
             "frametime": stride * dt / 1000.0,
         })
     logger.info(f"[json] {len(clips)} continuous clip(s) of >= {cfg.get('min_frames', 16)} frames, "
                 f"{len(names)} joints, {1000.0 / dt:.1f} fps" + (f", every {stride} frames kept" if stride > 1 else ""))
     return clips
+
+
+def reshape_targets(target, ids, lengths, layout, cfg):
+    """[T,J,3] a reshaped clip's target (y-up, the reshaped input, track_clips) with its spine and
+    collarbone joints at the clip's bone lengths [J] (build_sample's, measured on the input):
+    data.spine_target = "curved": the spine joints from spine_fixed (the rest chain at those
+    lengths, bent to span the tracked mid hip -> neck), else the input's; the collarbone joints
+    carried by the target's Spine2 (clavicle_targets). The bones then all have the skeleton's
+    lengths: the target is reachable (spine_fixed's out-of-reach frames apart)."""
+    at = {jid: k for k, jid in enumerate(ids)}
+    target = target.copy()
+    if cfg.get("spine_target", "straight") == "curved":
+        chain = [at[jid] for jid in (*SPINE_IDS, "1")]
+        spine, _, out_of_reach = spine_fixed(target[:, at["8"]], target[:, at["1"]], target[:, at["9"]], target[:, at["12"]],
+                                             _spine_rest(layout), lengths[chain])
+        for jid, points in zip(SPINE_IDS, spine):
+            target[:, at[jid]] = points
+        if out_of_reach.any():
+            logger.debug(f"[json] spine target: {out_of_reach.mean():.1%} of the frames out of reach (resized)")
+    clavicles = clavicle_targets(target[:, at["33"]], target[:, at["1"]], target[:, at["2"]], target[:, at["5"]], layout,
+                                 {jid: float(lengths[at[jid]]) for jid in CLAVICLE_IDS})
+    for jid, points in clavicles.items():
+        target[:, at[jid]] = points
+    return target
+
+
+def clip_lengths(P, parents, ids, cfg):
+    """[J] a clip's bone lengths (its skeleton, build_sample's): medians over its frames P [T,J,3]
+    (y-up), the upright ones with data.reshape (upright_frames)."""
+    upright = upright_frames(P[:, ids.index("1")] - P[:, 0], cfg) if "1" in ids and ids[0] == "8" else np.ones(len(P), dtype=bool)
+    lengths = np.zeros(P.shape[1])
+    for j in range(1, P.shape[1]):
+        lengths[j] = np.median(np.linalg.norm(P[upright, j] - P[upright, parents[j]], axis=1))
+    return lengths
 
 
 def build_sample(clip, cfg, t5_embed):
@@ -608,9 +883,8 @@ def build_sample(clip, cfg, t5_embed):
     r = min(_ref_frame(cfg), T - 1)
     pos_rel = P - P[:, :1]
 
-    lengths = np.zeros(J)
-    for j in range(1, J):
-        lengths[j] = np.median(np.linalg.norm(P[:, j] - P[:, parents[j]], axis=1))
+    ids = clip.get("ids") or []
+    lengths = clip_lengths(P, parents, ids, cfg)
     have_dirs = all(d is not None for d in clip["rest_dirs"][1:])
     offsets = np.zeros((J, 3))
     if have_dirs:
@@ -639,7 +913,10 @@ def build_sample(clip, cfg, t5_embed):
     position = (pos_rel / M).astype(np.float32)
     offset_a = (offsets / M * E).astype(np.float32)
     # the loss's target (curved spine): normalized like the positions, same root (the mid hip)
+    # (data.spine_target = "ik_fit": the fitted positions as they are, data/ik_fit.py)
     target = clip.get("targets")
+    if cfg.get("reshape") and target is not None and cfg.get("spine_target") != "ik_fit":
+        target = reshape_targets(target, ids, lengths, clip["layout"], cfg)
     target_position = position if target is None else ((target - P[:, :1]) / M).astype(np.float32)
 
     edge_rel, topo_rel = create_topology_edge_relations(parents, max_path_len=5)

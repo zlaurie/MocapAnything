@@ -8,7 +8,8 @@
 # Train: random windows, reference frame anywhere in the clip (as the zoo loader), random yaw.
 # Test: fixed windows, reference = first frame of the clip (as inference).
 # target_position: what the loss compares the FK with (data.spine_target = "curved": the positions
-# with a curved spine, positions_json.track_clips; else the positions), cut and turned with them.
+# with a curved spine, positions_json.track_clips; "ik_fit": the targets fitted offline, read from
+# their cache, data/ik_fit.py; else the positions), cut and turned with them.
 # Split: the last data.test_fraction of each track's time span is the test set.
 # dir_joint_mask [J]: the joints whose bone from their parent is in data.dir_bones ("parent-child"
 # json ids), for the loss's bone-direction term (utils/loss.compute_position_loss, dir_wt);
@@ -24,6 +25,7 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
+from data.ik_fit import load_cache
 from data.loader_v2 import collate_anyspecies_padded
 from data.positions_json import build_sample, get_layout, load_rig, make_embedder, solve_frame_rotations, track_clips
 from utils.logger import logger
@@ -31,6 +33,13 @@ from utils.logger import logger
 
 SPINE_BONES = ("8-31", "31-32", "32-33", "33-1")
 LEAN_ENDS = ("8", "1")   # mid hip, neck
+
+
+def split_frames(ts, split_mode, test_fraction):
+    """[N] bool: a track's frames (ts [N] ms) in the split, the last test_fraction of its time span
+    the test set (train/fit_targets.py cuts the same)."""
+    cut = ts[0] + (1.0 - test_fraction) * (ts[-1] - ts[0])
+    return ts < cut if split_mode == "train" else ts >= cut
 
 
 def _bone_mask(ids, parents, bones):
@@ -77,14 +86,18 @@ class PositionsWindowDataset(Dataset):
         for path in files:
             d = np.load(path)
             ts, ids, P = d["ts"], [str(i) for i in d["joint_ids"]], d["positions"]
-            cut = ts[0] + (1.0 - test_fraction) * (ts[-1] - ts[0])
-            sel = ts < cut if split_mode == "train" else ts >= cut
+            sel = split_frames(ts, split_mode, test_fraction)
             if sel.sum() < 2:
                 continue
             tag = os.path.splitext(os.path.basename(path))[0] + "_"
+            fitted = load_cache(path, split_mode, cfg) if cfg.get("spine_target") == "ik_fit" else None
             for clip in track_clips(ts[sel], ids, P[sel], cfg, layout, tag=tag):   # applies data.frame_stride
                 if len(clip["positions"]) < window:
                     continue
+                if fitted is not None:   # data.spine_target = "ik_fit": the targets fitted offline (train/fit_targets.py)
+                    if clip["rel"] not in fitted:
+                        raise RuntimeError(f"{clip['rel']}: not in the fitted targets' cache of {path} ({split_mode}): run train/fit_targets.py again")
+                    clip["targets"] = fitted[clip["rel"]]
                 sample, offsets = build_sample(clip, {**cfg, "ref_frame": 0}, embed)
                 for k in ("rot6d_a", "image_embed", "memory_pose", "memory_rot6d"):
                     sample.pop(k)

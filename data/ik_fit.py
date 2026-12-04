@@ -6,10 +6,17 @@
 # Every target bone then has the skeleton's length (reachable), and the error goes where the
 # weights put it. The terms:
 #   - positions (cm): every joint; the neck's error along the mid hip -> neck line at NECK_ALONG of
-#     its weight (the tracker's torso length is off on leans, its direction isn't);
+#     its weight (the tracker's torso length is off on leans, its direction isn't); the joints of
+#     RELATIVE by their offset from their anchor: the head, face, shoulders and collarbones from the
+#     neck, the elbows from their shoulder, so they move with the neck when it takes the torso's
+#     length back (matched in place, the neck got ahead of the shoulders, held back by the arms,
+#     and the head bone tipped back to reach a head left behind); the wrists stay matched in place;
 #   - spine prior (with the spine joints): each spine bone's direction vs spine_curved's (the lean
 #     table), x10 cm;
-#   - smoothness: the joints' acceleration over the clip's frames (cm per frame^2).
+#   - smoothness: the joints' acceleration over the clip's frames (cm per frame^2), SMOOTH divided by
+#     data.frame_stride^4: per kept frame the same motion has stride^2 the acceleration, so the
+#     weight set at stride 1 (the prototype) keeps its balance with the positions (undivided, the
+#     term cut across the fast hands' arc at stride 2).
 # Adam from the direction-matching solve (solve_frame_rotations), all the clips of a batch at once.
 # Run once (train/fit_targets.py, one cache file per track and split, cache_file); the dataset
 # reads the caches (positions_dataset.py), never fits. datalab-skeleton's pose2pose.py (its
@@ -25,11 +32,13 @@ from data.positions_json import SPINE_IDS, _spine_rest, clip_lengths, solve_fram
 from utils.transforms3d import rotation_6d_to_matrix
 
 NECK_ALONG = 0.1     # weight of the neck's error along the torso line
+# joint: anchor, the joint's error measured from its anchor's (the anchor's own error, not its offset)
+RELATIVE = {**{jid: "1" for jid in ("35", "0", "15", "16", "17", "18", "2", "5", "29", "30")}, "3": "2", "6": "5"}
 SPINE_PRIOR = 1.0    # weight of the spine directions' term (x10 cm)
-SMOOTH = 1.0         # weight of the acceleration term
+SMOOTH = 1.0         # weight of the acceleration term at frame stride 1 (divided by the stride^4)
 STEPS, LR = 600, 0.01
 MAX_ROWS = 60000     # frames per batch (GPU memory)
-FIT_SETTINGS = {"neck_along": NECK_ALONG, "spine_prior": SPINE_PRIOR, "smooth": SMOOTH, "steps": STEPS, "lr": LR}
+FIT_SETTINGS = {"neck_along": NECK_ALONG, "relative": RELATIVE, "spine_prior": SPINE_PRIOR, "smooth": SMOOTH, "smooth_per_stride": "stride^-4", "steps": STEPS, "lr": LR}
 # the data settings that change the clips or their skeletons (the cache is only valid for them)
 DATA_KEYS = ("layout", "joint_ids", "up_axis", "min_frames", "frame_stride", "drop_bad_frames", "rig_bvh", "rig_map",
              "reshape", "length_upright_deg", "test_fraction")
@@ -123,13 +132,20 @@ def _fit_batch(clips, cfg, device):
     spine_children = [at[j] for j in (*SPINE_IDS, "1")] if spine else []
     triples = torch.as_tensor(triples, dtype=torch.long, device=device) if triples else None
     neck = at["1"]
+    relative = torch.zeros(len(ids), 1, device=device)   # 1 on the joints whose error is measured from their anchor
+    anchor = torch.arange(len(ids), device=device)
+    for jid, anchor_id in RELATIVE.items():
+        if jid in at and anchor_id in at:
+            relative[at[jid]], anchor[at[jid]] = 1.0, at[anchor_id]
     torso_dir = target[:, neck] / target[:, neck].norm(dim=-1, keepdim=True)
+    smooth = SMOOTH / cfg.get("frame_stride", 1) ** 4
     optimiser = torch.optim.Adam([rot6d], lr=LR)
 
     # step 3: the fit
     for _ in range(STEPS):
         pos = skeleton.positions(rotation_6d_to_matrix(rot6d), offsets)
         error = 100 * (pos - target)
+        error = error - relative * error[:, anchor]
         along = (error[:, neck] * torso_dir).sum(-1, keepdim=True) * torso_dir
         error = torch.cat([error[:, :neck], (error[:, neck] - along + NECK_ALONG ** 0.5 * along)[:, None], error[:, neck + 1:]], 1)
         loss = error.pow(2).sum(-1).mean()
@@ -138,7 +154,7 @@ def _fit_batch(clips, cfg, device):
             loss = loss + SPINE_PRIOR * (10 * (bones / bones.norm(dim=-1, keepdim=True) - prior)).pow(2).sum(-1).mean()
         if triples is not None:
             accel = 100 * (pos[triples[:, 2]] - 2 * pos[triples[:, 1]] + pos[triples[:, 0]])
-            loss = loss + SMOOTH * accel.pow(2).sum(-1).mean() * len(triples) / len(pos)
+            loss = loss + smooth * accel.pow(2).sum(-1).mean() * len(triples) / len(pos)
         optimiser.zero_grad()
         loss.backward()
         optimiser.step()

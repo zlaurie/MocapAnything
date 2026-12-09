@@ -19,7 +19,8 @@ from utils.common import set_seed
 from utils.rotation import bvh_forward, rot6d_to_fk_positions, rot6d_to_rotmat_tensor
 from utils.dist_utils import *
 from utils.loss import compute_rot_loss, get_loss_fn, masked_loss, rot6d_vel_loss, rot6d_acc_loss, angle_L1, angle_velocity_L1
-from utils.loss import compute_position_loss, fk_positions_cm, masked_mpjpe, masked_mpjve, bone_angle_deg
+from utils.loss import (compute_position_loss, fk_positions_cm, masked_mpjpe, masked_mpjve, bone_angle_deg,
+                        own_rest_directions, own_rest_joint_mask, bone_vectors)
 from utils.train_utils import *
 from utils.config_utils import load_yaml_config, dump_yaml_config
 import argparse
@@ -110,6 +111,14 @@ def evaluate_position_metrics(model_out, batch):
     for name, key in (("spine_deg", "spine_joint_mask"), ("dir_deg", "dir_joint_mask")):
         mask = joint_mask & batch[key].bool()
         metrics[name] = masked_loss(angle, torch.zeros_like(angle), mask, nn.L1Loss(reduction='none')) if mask.any() else torch.tensor(0.0)
+    # data.own_rest (option C): the angle (deg) between the predicted bone on the tracking's T-pose and
+    # the target's, every bone
+    if "own_rest_dir" in batch:
+        unit = lambda v: torch.nn.functional.normalize(v.float(), dim=-1, eps=1e-6)
+        parents = batch["parent_a"].reshape(target_pos.shape[0], -1)
+        cos = (own_rest_directions(pred_rot6d, batch) * unit(bone_vectors(target_pos, parents))).sum(-1)
+        angle = torch.rad2deg(torch.acos(cos.clamp(-1.0, 1.0)))[..., None]
+        metrics["own_rest_deg"] = masked_loss(angle, torch.zeros_like(angle), own_rest_joint_mask(batch), nn.L1Loss(reduction='none'))
     return metrics
 
 
@@ -138,6 +147,8 @@ def run_evaluation(
     position_only = cfg["data"].get("source") == "positions"
     if position_only:
         metric_sums = {"mpjpe_cm": 0.0, "mpjve_cm": 0.0, "rot_acc": 0.0, "spine_deg": 0.0, "dir_deg": 0.0}
+        if cfg["data"].get("own_rest"):
+            metric_sums["own_rest_deg"] = 0.0
     else:
         metric_sums = {
             "rot_l1": 0.0,
@@ -382,7 +393,9 @@ def train_pose2rot(cfg):
         load_pretrain_strict(model.module if distributed else model, pretrain_ckpt)
 
     best_test_loss = float("inf")
-    best_metric = "mpjpe_cm" if position_only else "rot_l1"
+    # train.best_metric: the test metric of the best checkpoint (option C: own_rest_deg, the mpjpe
+    # is against the raw tracking, whose shape the avatar doesn't have)
+    best_metric = train_cfg.get("best_metric") or ("mpjpe_cm" if position_only else "rot_l1")
     eval_metrics = None
     best_ckpt_path = os.path.join(base_dir, f"{PROCESS_NAME}_ckpt_best.pt")
     start_epoch = 0

@@ -14,6 +14,9 @@
 # dir_joint_mask [J]: the joints whose bone from their parent is in data.dir_bones ("parent-child"
 # json ids), for the loss's bone-direction term (utils/loss.compute_position_loss, dir_wt);
 # spine_joint_mask [J]: the spine chain's bones (SPINE_BONES), for the test metric spine_deg.
+# own_rest_dir [J,3] (data.own_rest, option C): the bones' unit rest directions on the tracking's
+# T-pose (positions_json.tracking_rest_dirs), for the loss's own_rest terms; not turned by the yaw
+# augmentation (rest-pose directions, the model's rotations carry the facing).
 # data.lean_weight (train, random windows only): windows whose hips -> neck lean (deg from vertical,
 # max over the window) goes far forward drawn more often: weight 1 below from_deg, max_weight from
 # to_deg on, linear between; null: every window start alike.
@@ -27,7 +30,8 @@ from torch.utils.data import Dataset
 
 from data.ik_fit import load_cache
 from data.loader_v2 import collate_anyspecies_padded
-from data.positions_json import build_sample, get_layout, load_rig, make_embedder, solve_frame_rotations, track_clips
+from data.positions_json import (build_sample, get_layout, load_rig, make_embedder, solve_frame_rotations, track_clips,
+                                 tracking_rest_dirs)
 from utils.logger import logger
 
 
@@ -104,6 +108,8 @@ class PositionsWindowDataset(Dataset):
                 pos_rel = clip["positions"] - clip["positions"][:, :1]
                 sample["dir_joint_mask"] = _bone_mask(clip["ids"], clip["parents"], cfg.get("dir_bones") or ())
                 sample["spine_joint_mask"] = _bone_mask(clip["ids"], clip["parents"], SPINE_BONES)
+                if cfg.get("own_rest"):
+                    sample["own_rest_dir"] = tracking_rest_dirs(clip, cfg)
                 self.clips.append({
                     "base": sample, "offsets": offsets, "parents": clip["parents"], "fold": clip["fold"],
                     "pos_scale": np.float32(np.abs(pos_rel).max()),   # meters per unit of sample["position"]
@@ -201,4 +207,9 @@ def collate_positions(batch):
         for i, b in enumerate(batch):
             mask[i, :b["J"]] = b[key][:J_max]
         out[key] = torch.from_numpy(mask)
+    if "own_rest_dir" in batch[0]:   # data.own_rest: padded with zeros (masked by joint_mask)
+        dirs = np.zeros((len(batch), J_max, 3), dtype=np.float32)
+        for i, b in enumerate(batch):
+            dirs[i, :b["J"]] = b["own_rest_dir"][:J_max]
+        out["own_rest_dir"] = torch.from_numpy(dirs)
     return out

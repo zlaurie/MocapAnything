@@ -118,6 +118,9 @@ NECK_POINT = (-0.050, -0.042)
 # Each part's joint gets the rig's T-pose position minus the tracking's (reshape_offsets), in the
 # part's frame, turned with it every frame (reshape). As datalab-skeleton's
 # src/pose2rot/layout/tpose.py and processes/p_pose2rot_pre/reshape.py, the same values.
+# data.own_rest (option C, datalab-skeleton's src/pose2rot/FINETUNE_C.md; excludes data.reshape):
+# nothing reshaped, the loss compares bone directions with the model's rotations on the tracking's
+# T-pose (tracking_tpose, the same measured values), not on the rig's: each body turned from its own rest.
 # The tracking's shoulders around its neck and hips around its mid hip, upright: (up, forward,
 # half width), shares of mid hip -> neck, left / right averaged (medians on tennis).
 TRACKED_SHOULDERS = (-0.079, -0.006, 0.2925)
@@ -873,6 +876,62 @@ def clip_lengths(P, parents, ids, cfg):
     for j in range(1, P.shape[1]):
         lengths[j] = np.median(np.linalg.norm(P[upright, j] - P[upright, parents[j]], axis=1))
     return lengths
+
+
+def tracking_tpose(layout, cfg):
+    """{json id: [3]} (y-up, the rig's axes and scale, mid hip at 0) the tracking's T-pose as the
+    loss's target has it (data.own_rest): the mid hip and json neck the rig's, the hips around the
+    mid hip and the shoulders around the neck as measured (TRACKED_HIPS / TRACKED_SHOULDERS, in the
+    rig's T-pose frame, reshape_offsets' step 1), the spine and collarbone joints through the same
+    rules as the target (track_clips: spine_curved or spine_straight, clavicle_points), every other
+    joint at the rig's offset from its parent (a limb has no shape of its own to measure)."""
+    rest = _layout_rest(layout)
+
+    # step 1: the rig's T-pose frame, as reshape_offsets
+    length = np.linalg.norm(rest["1"] - rest["8"])
+    up = (rest["1"] - rest["8"]) / length
+    axes = _part_frame(up[None], np.array([[1.0, 0.0, 0.0]]))[0]   # rows (left, up, forward)
+
+    # step 2: the measured hips and shoulders
+    fixed = {"8": rest["8"], "1": rest["1"]}
+    for sides, (height, ahead, half_width), origin in ((HIP_SIDES, TRACKED_HIPS, "8"), (SHOULDER_SIDES, TRACKED_SHOULDERS, "1")):
+        for jid, side in sides.items():
+            fixed[jid] = rest[origin] + length * axes.T @ np.array([side * half_width, height, ahead])
+
+    # step 3: the spine and collarbone joints from them, as the target's (one-frame arrays)
+    layout_ids = {jid for jid, *_ in layout}
+    frame = lambda jid: fixed[jid][None]
+    if set(SPINE_IDS) <= layout_ids:
+        spine_target = cfg.get("spine_target", "straight")
+        if spine_target == "curved":
+            spine = spine_curved(frame("8"), frame("1"), frame("9"), frame("12"), _spine_rest(layout))
+        elif spine_target == "straight":
+            spine = spine_straight(frame("8"), frame("1"), _spine_rest(layout))
+        else:
+            raise ValueError(f"data.own_rest needs data.spine_target 'curved' or 'straight', got {spine_target!r}")
+        fixed.update({jid: points[0] for jid, points in zip(SPINE_IDS, spine)})
+    if set(CLAVICLE_IDS) <= layout_ids:
+        fixed.update({jid: points[0] for jid, points in clavicle_points(*(frame(jid) for jid in CLAVICLE_SOURCES), layout).items()})
+
+    # step 4: the other joints hang from their parent at the rig's offset (parents come first)
+    pose = {}
+    for jid, _, par, _, _ in layout:
+        pose[jid] = fixed[jid] if jid in fixed else pose[par] + (rest[jid] - rest[par])
+    return pose
+
+
+def tracking_rest_dirs(clip, cfg):
+    """[J,3] unit rest directions of a clip's bones (its kept joints and parents; root: 0) on the
+    tracking's T-pose (tracking_tpose), for data.own_rest (utils/loss.own_rest_direction_error)."""
+    if cfg.get("reshape"):
+        raise RuntimeError("data.own_rest and data.reshape exclude each other (option C vs option E)")
+    pose = tracking_tpose(clip["layout"], cfg)
+    ids, parents = clip["ids"], clip["parents"]
+    dirs = np.zeros((len(ids), 3))
+    for j in range(1, len(ids)):
+        bone = pose[ids[j]] - pose[ids[parents[j]]]
+        dirs[j] = bone / np.linalg.norm(bone)
+    return dirs.astype(np.float32)
 
 
 def build_sample(clip, cfg, t5_embed):

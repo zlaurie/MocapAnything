@@ -2,7 +2,7 @@
 import torch
 from typing import Callable, Dict, Any
 from .common import apply_joint_mask
-from .rotation import rot6d_to_fk_positions, rot6d_to_rotmat_batch
+from .rotation import bvh_forward, rot6d_to_fk_positions, rot6d_to_rotmat_batch, rot6d_to_rotmat_tensor
 from scipy.spatial.transform import Rotation as R
 import numpy as np
 import torch.nn as nn
@@ -339,6 +339,38 @@ def bone_direction_error(pred_pos, target_pos, parents, scale_cm):
     return scale_cm * (unit(bone_vectors(pred_pos, parents)) - unit(bone_vectors(target_pos, parents)))
 
 
+def own_rest_directions(pred_rot6d, batch):
+    """[B, F, J, 3] the predicted bone directions on the tracking's T-pose (data.own_rest, option C):
+    each bone's direction is its parent joint's global rotation times its rest direction, and the
+    global rotations don't depend on the rest offsets, so the model's rotations put on the
+    tracking's rest directions (batch["own_rest_dir"]) instead of the rig's: the turn of each bone
+    from the tracking's own rest. Root / padding: their rest direction (0), masked by the callers."""
+    rotations = rot6d_to_rotmat_tensor(pred_rot6d.float())
+    out = []
+    for rotation, offset, parent, rest_dir in zip(rotations, batch["offset_a"], batch["parent_a"], batch["own_rest_dir"]):
+        parent = parent.reshape(-1)
+        global_rotation, _ = bvh_forward(rotation, torch.zeros_like(rotation[:, 0, :, 0]), offset.reshape(-1, 3).float(), parent)
+        parent_rotation = global_rotation[:, parent.long().clamp(min=0)]   # [F, J, 3, 3]
+        out.append(torch.einsum("fjab,jb->fja", parent_rotation, rest_dir.float()))
+    return torch.stack(out, dim=0)
+
+
+def own_rest_direction_error(pred_rot6d, target_pos, batch, scale_cm):
+    """([B, F, J, 3] direction error, [B, F-1, J, 3] its frame-to-frame change) times scale_cm: the
+    predicted bone directions on the tracking's T-pose (own_rest_directions) minus the target's unit
+    bone directions. The tracked bone vs the tracking's rest, the avatar's bone (the same rotations)
+    vs its rest: the constant shape difference between the two bodies is not in it, nor any bone
+    length (unit directions on both sides)."""
+    unit = lambda v: torch.nn.functional.normalize(v.float(), dim=-1, eps=1e-6)
+    err = scale_cm * (own_rest_directions(pred_rot6d, batch) - unit(bone_vectors(target_pos, batch["parent_a"].reshape(target_pos.shape[0], -1))))
+    return err, err[:, 1:] - err[:, :-1]
+
+
+def own_rest_joint_mask(batch):
+    """[B, J] bool: the joints with a bone from a kept parent (not the root, not padding)."""
+    return batch["joint_mask"].bool() & (batch["parent_a"].reshape(batch["joint_mask"].shape[0], -1) >= 0)
+
+
 def bone_angle_deg(pred_pos, target_pos, parents):
     """[B, F, J] angle (deg) between the FK and target bone directions (metric, not a loss)."""
     unit = lambda v: torch.nn.functional.normalize(v.float(), dim=-1, eps=1e-6)
@@ -351,7 +383,10 @@ def compute_position_loss(model_out, batch, weight_cfg, pos_criterion):
     positions, in cm, plus their velocities; optional smoothness of the predicted rotations (rot_acc_wt:
     second difference of rot6d towards 0, nothing else constrains twist); optional bone directions
     (dir_wt: bone_direction_error on the joints of batch["dir_joint_mask"], data.dir_bones, L1, times
-    dir_scale_cm), so that an angle error counts as much on a short bone (the spine) as on a long one."""
+    dir_scale_cm), so that an angle error counts as much on a short bone (the spine) as on a long one;
+    optional option C (own_rest_wt / own_rest_vel_wt, data.own_rest: own_rest_direction_error on
+    every bone, L1, times dir_scale_cm, and its frame-to-frame change), with pos_wt / pos_vel_wt
+    at 0 the whole loss (datalab-skeleton's src/pose2rot/FINETUNE_C.md)."""
     joint_mask = batch["joint_mask"].bool()
     pos_mask = joint_mask & (~batch["static_pos_joint_mask"].bool())
     rot_mask = joint_mask & (~batch["static_rot_joint_mask"].bool())
@@ -381,6 +416,16 @@ def compute_position_loss(model_out, batch, weight_cfg, pos_criterion):
         loss_dir = masked_loss(err, torch.zeros_like(err), joint_mask & batch["dir_joint_mask"].bool(), nn.L1Loss(reduction='none'))
         loss_dict["loss_dir"] = loss_dir
         total_loss = total_loss + weight_cfg["dir_wt"] * loss_dir
+
+    if weight_cfg.get("own_rest_wt", 0.0) > 0 or weight_cfg.get("own_rest_vel_wt", 0.0) > 0:
+        if "own_rest_dir" not in batch:
+            raise RuntimeError("train.weight.own_rest_wt / own_rest_vel_wt > 0 need data.own_rest (data/positions_dataset.py)")
+        err, err_vel = own_rest_direction_error(pred_rot6d, target_pos, batch, weight_cfg.get("dir_scale_cm", 10.0))
+        mask = own_rest_joint_mask(batch)
+        for key, value in (("own_rest", err), ("own_rest_vel", err_vel)):
+            if weight_cfg.get(f"{key}_wt", 0.0) > 0:
+                loss_dict[f"loss_{key}"] = masked_loss(value, torch.zeros_like(value), mask, nn.L1Loss(reduction='none'))
+                total_loss = total_loss + weight_cfg[f"{key}_wt"] * loss_dict[f"loss_{key}"]
 
     loss_dict["total_loss"] = total_loss
     return total_loss, loss_dict

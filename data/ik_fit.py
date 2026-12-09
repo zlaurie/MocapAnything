@@ -17,9 +17,20 @@
 #     data.frame_stride^4: per kept frame the same motion has stride^2 the acceleration, so the
 #     weight set at stride 1 (the prototype) keeps its balance with the positions (undivided, the
 #     term cut across the fast hands' arc at stride 2).
+# Options (the data config, each off when absent; datalab-skeleton's gbl.config P2R_IKFIT_*, its FINETUNE_IKFIT.md):
+#   - data.ik_fit_free_hips: the pelvis takes back the torso length the tracker loses on bends, instead of the neck
+#     (which carries the head, shoulders and collarbones out along the torso with it): a per-frame shift of the whole
+#     skeleton (the fitted mid hip off the tracked one), the neck matched at full weight, the mid hip's and hips' errors
+#     along the mid hip -> neck line at HIP_ALONG of their weight (across it kept). The fitted positions keep the shift
+#     (the target's mid hip off the input's);
+#   - data.ik_fit_fix_neck (needs data.ik_fit_free_hips): the neck's position error weighted by NECK_WEIGHT, so the legs
+#     can't pull it off the tracked neck: the whole length to the pelvis;
+#   - data.ik_fit_spine2_neck: the spine prior's top bone (Spine2 -> neck) towards the input's direction instead of the
+#     curve's ("reshaped": that bone only; "spread": the turn that takes it there spread up the chain, SPREAD_SHARES per
+#     bone from the mid hip, so the back stays curved without a kink at Spine2; "prior": off).
 # Adam from the direction-matching solve (solve_frame_rotations), all the clips of a batch at once.
 # Run once (train/fit_targets.py, one cache file per track and split, cache_file); the dataset
-# reads the caches (positions_dataset.py), never fits. datalab-skeleton's pose2pose.py (its
+# reads the caches (positions_dataset.py), never fits. datalab-skeleton's pose2rot_ikfit.py (its
 # processes/p_pose2rot_pre/ikfit.py) is the same fit, to look at it in the viewer.
 import hashlib
 import json
@@ -28,7 +39,7 @@ import os
 import numpy as np
 import torch
 
-from data.positions_json import SPINE_IDS, _spine_rest, clip_lengths, solve_frame_rotations, spine_curved
+from data.positions_json import SPINE_IDS, _axis_angles, _spine_rest, clip_lengths, solve_frame_rotations, spine_curved
 from utils.transforms3d import rotation_6d_to_matrix
 
 NECK_ALONG = 0.1     # weight of the neck's error along the torso line
@@ -38,16 +49,38 @@ SPINE_PRIOR = 1.0    # weight of the spine directions' term (x10 cm)
 SMOOTH = 1.0         # weight of the acceleration term at frame stride 1 (divided by the stride^4)
 STEPS, LR = 600, 0.01
 MAX_ROWS = 60000     # frames per batch (GPU memory)
+HIP_ALONG = 0.1      # data.ik_fit_free_hips: the weight of the mid hip's and hips' errors along the torso line
+HIP_JOINTS = ("8", "9", "12")
+NECK_WEIGHT = 10.0   # data.ik_fit_fix_neck: the neck's error weight (its square in the cost)
+SPREAD_SHARES = (0.0, 1 / 3, 2 / 3, 1.0)   # data.ik_fit_spine2_neck = "spread": the top bone's turn per spine bone
 FIT_SETTINGS = {"neck_along": NECK_ALONG, "relative": RELATIVE, "spine_prior": SPINE_PRIOR, "smooth": SMOOTH, "smooth_per_stride": "stride^-4", "steps": STEPS, "lr": LR}
 # the data settings that change the clips or their skeletons (the cache is only valid for them)
 DATA_KEYS = ("layout", "joint_ids", "up_axis", "min_frames", "frame_stride", "drop_bad_frames", "rig_bvh", "rig_map",
              "reshape", "length_upright_deg", "test_fraction")
 
 
+# the data settings added later: in the hash only when on (the earlier caches stay valid)
+OPTIONAL_KEYS = ("reshape_head", "reshape_face_turn", "reshape_shoulders", "ik_fit_free_hips", "ik_fit_fix_neck", "ik_fit_spine2_neck")
+
+
+def fit_options(cfg):
+    """(free_hips, fix_neck, spine2_neck) of the data config (off when absent)."""
+    free_hips, fix_neck, spine2_neck = bool(cfg.get("ik_fit_free_hips")), bool(cfg.get("ik_fit_fix_neck")), cfg.get("ik_fit_spine2_neck") or "prior"
+    if spine2_neck not in ("prior", "reshaped", "spread"):
+        raise ValueError(f"data.ik_fit_spine2_neck must be 'prior', 'reshaped' or 'spread', got {spine2_neck!r}")
+    if fix_neck and not free_hips:
+        raise ValueError("data.ik_fit_fix_neck needs data.ik_fit_free_hips (the pelvis takes the length)")
+    return free_hips, fix_neck, spine2_neck
+
+
 def cache_file(npz_path, split, cfg):
     """The cache of a track's split: <track folder>/ik_fit/<track>_<split>_<hash>.npz, the hash over
-    FIT_SETTINGS and the data settings DATA_KEYS."""
-    settings = {"fit": FIT_SETTINGS, "data": {key: cfg.get(key) for key in DATA_KEYS}}
+    FIT_SETTINGS, the data settings DATA_KEYS and those of OPTIONAL_KEYS that are on (the face turn
+    only with the head)."""
+    data = {key: cfg.get(key) for key in DATA_KEYS}
+    data.update({key: cfg[key] for key in OPTIONAL_KEYS
+                 if cfg.get(key) not in (None, False, "prior") and (key != "reshape_face_turn" or cfg.get("reshape_head"))})
+    settings = {"fit": FIT_SETTINGS, "data": data}
     digest = hashlib.sha1(json.dumps(settings, sort_keys=True, default=str).encode()).hexdigest()[:10]
     name = os.path.splitext(os.path.basename(npz_path))[0]
     return os.path.join(os.path.dirname(npz_path), "ik_fit", f"{name}_{split}_{digest}.npz")
@@ -97,12 +130,27 @@ class _Skeleton:
         return torch.einsum("ia,nac->nic", self.path, bones)
 
 
+def _spread_top_turn(directions, top):
+    """[T,4,3] unit spine bone directions (mid hip -> neck) with the turn taking the last one onto top [T,3] (unit)
+    spread up the chain: bone k turned by SPREAD_SHARES[k] of it, about the same axis (the last one ends on top)."""
+    axis = np.cross(directions[:, -1], top)
+    sine = np.linalg.norm(axis, axis=-1)
+    angle = np.arctan2(sine, np.sum(directions[:, -1] * top, -1))
+    axis = np.where(sine[:, None] > 1e-9, axis / np.maximum(sine, 1e-12)[:, None], np.array([1.0, 0.0, 0.0]))
+    angle = np.where(sine > 1e-9, angle, 0.0)
+    out = []
+    for k, share in enumerate(SPREAD_SHARES):
+        out.append(np.einsum("nij,nj->ni", _axis_angles(axis, share * angle), directions[:, k]))
+    return np.stack(out, 1)
+
+
 def _fit_batch(clips, cfg, device):
     """The clips (one layout) fitted together -> [fitted [T,J,3] per clip] (y-up, the clip's root)."""
     ids, parents = clips[0]["ids"], [int(p) for p in clips[0]["parents"]]
     at = {jid: k for k, jid in enumerate(ids)}
     spine = all(j in at for j in (*SPINE_IDS, "1", "9", "12"))
     skeleton = _Skeleton(parents, device)
+    free_hips, fix_neck, spine2_neck = fit_options(cfg)
 
     # step 1: per clip, the skeleton's offsets (rest directions x the clip's lengths), the root-relative
     # positions, the start (direction matching per frame), the spine prior, the smoothness triples
@@ -120,7 +168,12 @@ def _fit_batch(clips, cfg, device):
             curved = spine_curved(P[:, 0], P[:, at["1"]], P[:, at["9"]], P[:, at["12"]], _spine_rest(clip["layout"]))
             chain = [P[:, 0], *curved, P[:, at["1"]]]
             bones = np.stack([b - a for a, b in zip(chain[:-1], chain[1:])], 1)
-            priors.append(bones / np.linalg.norm(bones, axis=-1, keepdims=True))
+            bones = bones / np.linalg.norm(bones, axis=-1, keepdims=True)
+            if spine2_neck != "prior":   # the top bone towards the input's Spine2 -> neck ("spread": the turn up the chain)
+                top = P[:, at["1"]] - P[:, at["33"]]
+                top = top / np.linalg.norm(top, axis=-1, keepdims=True)
+                bones = np.concatenate([bones[:, :3], top[:, None]], 1) if spine2_neck == "reshaped" else _spread_top_turn(bones, top)
+            priors.append(bones)
         triples += [(start + t - 2, start + t - 1, start + t) for t in range(2, len(P))]
         start += len(P)
 
@@ -139,16 +192,33 @@ def _fit_batch(clips, cfg, device):
             relative[at[jid]], anchor[at[jid]] = 1.0, at[anchor_id]
     torso_dir = target[:, neck] / target[:, neck].norm(dim=-1, keepdim=True)
     smooth = SMOOTH / cfg.get("frame_stride", 1) ** 4
-    optimiser = torch.optim.Adam([rot6d], lr=LR)
+    weight = torch.ones(len(ids), 1, device=device)   # per joint, on its position error
+    if fix_neck:
+        weight[neck] = NECK_WEIGHT
+    parameters = [rot6d]
+    if free_hips:   # the skeleton's shift (y-up), the weights of the errors along the torso line per joint
+        shift = torch.nn.Parameter(torch.zeros(len(target), 1, 3, device=device))
+        parameters.append(shift)
+        along_weight = torch.ones(len(ids), 1, device=device)
+        for jid in HIP_JOINTS:
+            if jid in at:
+                along_weight[at[jid]] = HIP_ALONG
+    optimiser = torch.optim.Adam(parameters, lr=LR)
 
     # step 3: the fit
     for _ in range(STEPS):
         pos = skeleton.positions(rotation_6d_to_matrix(rot6d), offsets)
+        if free_hips:
+            pos = pos + shift
         error = 100 * (pos - target)
         error = error - relative * error[:, anchor]
-        along = (error[:, neck] * torso_dir).sum(-1, keepdim=True) * torso_dir
-        error = torch.cat([error[:, :neck], (error[:, neck] - along + NECK_ALONG ** 0.5 * along)[:, None], error[:, neck + 1:]], 1)
-        loss = error.pow(2).sum(-1).mean()
+        if free_hips:   # every joint's error along the torso line at its along weight (the neck's full)
+            along = (error * torso_dir[:, None]).sum(-1, keepdim=True) * torso_dir[:, None]
+            error = error - along + along_weight ** 0.5 * along
+        else:
+            along = (error[:, neck] * torso_dir).sum(-1, keepdim=True) * torso_dir
+            error = torch.cat([error[:, :neck], (error[:, neck] - along + NECK_ALONG ** 0.5 * along)[:, None], error[:, neck + 1:]], 1)
+        loss = (weight * error).pow(2).sum(-1).mean()
         if spine:
             bones = torch.stack([pos[:, c] - pos[:, parents[c]] for c in spine_children], 1)
             loss = loss + SPINE_PRIOR * (10 * (bones / bones.norm(dim=-1, keepdim=True) - prior)).pow(2).sum(-1).mean()
@@ -159,9 +229,12 @@ def _fit_batch(clips, cfg, device):
         loss.backward()
         optimiser.step()
 
-    # step 4: back per clip, on the clip's root
+    # step 4: back per clip, on the clip's root (data.ik_fit_free_hips: shifted off it)
     with torch.no_grad():
-        fitted = skeleton.positions(rotation_6d_to_matrix(rot6d), offsets).cpu().numpy().astype(np.float64)
+        fitted = skeleton.positions(rotation_6d_to_matrix(rot6d), offsets)
+        if free_hips:
+            fitted = fitted + shift
+        fitted = fitted.cpu().numpy().astype(np.float64)
     out, start = [], 0
     for clip in clips:
         n = len(clip["positions"])

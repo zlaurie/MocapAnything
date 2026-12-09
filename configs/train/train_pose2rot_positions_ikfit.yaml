@@ -96,6 +96,12 @@ data:
   spine_target: ik_fit   # every joint's target fitted offline (data/ik_fit.py; train/fit_targets.py first)
   reshape: true          # the input reshaped to the avatar's shape (datalab-skeleton's P2R_RESHAPE)
   length_upright_deg: 10 # the bone lengths on the upright frames (datalab-skeleton's config.UPRIGHT_DEG)
+  reshape_head: true     # the head placed on the chest by torso lean (datalab-skeleton's P2R_RESHAPE_HEAD; positions_json NECK_LEAN)
+  reshape_face_turn: 0.75   # the face's share of that turn (P2R_RESHAPE_FACE_TURN)
+  reshape_shoulders: true   # the shoulders lower and forward on bends (P2R_RESHAPE_SHOULDERS; positions_json SHOULDER_LEAN)
+  ik_fit_free_hips: true    # the fit: the pelvis takes the torso length the tracker loses on bends (P2R_IKFIT_FREE_HIPS)
+  ik_fit_fix_neck: true     # the fit: the neck on the tracked one (P2R_IKFIT_FIX_NECK; needs ik_fit_free_hips)
+  ik_fit_spine2_neck: spread   # the fit: the spine prior's Spine2 -> neck from the input, spread up the chain (P2R_IKFIT_SPINE2_NECK)
   # bones of the direction term ("parent-child" json ids): spine chain, legs, collarbones, arms, neck -> head center.
   # Not the hand points (25-28) nor the face (0, 15-18): short, noisy bones the division by the length
   # would turn into large angles; nor the hip bones 8-9 / 8-12: the tracking and the rig's rest pose

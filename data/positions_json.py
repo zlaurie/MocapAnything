@@ -137,6 +137,30 @@ SPINE_LEAN = {"torso": [-30, 0, 15, 30, 45, 60, 90],
                        [-24.8, 0.0, 12.1, 24.8, 37.9, 51.1, 76.5],
                        [-34.6, 0.0, 18.0, 34.6, 50.4, 65.9, 98.7],
                        [-41.7, 0.0, 21.7, 41.7, 60.7, 79.4, 119.0]]}
+# data.reshape_head (with data.reshape; datalab-skeleton's gbl.config["P2R_RESHAPE_HEAD"], its FINETUNE_IKFIT.md, the
+# head placed on the chest): the tracker's head stays nearly upright above the neck point on bends, so the neck (json
+# neck -> head center) tilts back from the chest as the torso leans. The tracked neck direction is turned forward about
+# the chest's left axis by the gap, at the frame's torso lean (_torso_lean), between the usual direction of the v1 +
+# node_v2 avatar (NECK_LEAN["35"], the setup that looked right) and the tracking's own (NECK_LEAN["tracked"], the
+# reshaped tracking's median): a correction, so the head's own moves (looking up at the toss) stay. Both in the chest
+# frame (_part_frame), in rig axes through the same frame at the rig's rest (left +X, up +Y, forward +Z). The head center
+# (the ears' midpoint) is put at its tracked distance from the neck along the corrected direction, the face points (and
+# the head center joint) moved with it and turned around it by data.reshape_face_turn (default 0.75) of the correction
+# (0: the tracked gaze, 1: the head keeps its angle on the neck). The gap isn't 0 upright: the tracking's T-pose gets the
+# head center a little forward (a known exception there). As datalab-skeleton's processes/p_pose2rot_pre/reshape.py.
+NECK_LEAN = {"torso": [1.6, 15.0, 25.4, 43.3, 50.6],
+             "35": [[0.0, 0.9617, 0.274], [0.0, 0.9889, 0.1487], [0.0, 0.9969, 0.0792], [0.0, 0.9994, -0.0359], [0.0, 0.9993, -0.038]],
+             "tracked_torso": [2.9, 15.4, 25.5, 42.2, 51.3],
+             "tracked": [[0.0, 0.976, 0.2177], [0.0, 0.9972, -0.0746], [0.0, 0.9657, -0.2597], [0.0, 0.8975, -0.4409], [0.0, 0.88, -0.475]]}
+FACE_IDS = ("0", "15", "16", "17", "18")   # nose, eyes, ears (the head center from the ears)
+# data.reshape_shoulders (with data.reshape; datalab-skeleton's gbl.config["P2R_RESHAPE_SHOULDERS"]): the shoulders (and
+# the arms below them) moved further by torso lean. The tracker's neck point is locked to the shoulders, so the tracking
+# never shows them dropping and rolling forward on bends as a body does: the change of each arm joint around the json
+# neck from the rig's rest, in the chest frame (left, up, forward; shares of mid hip -> neck), by the torso lean, from
+# the Mixamo Kettlebell Swing clip on the avatar (symmetric). The collarbone bases stay.
+SHOULDER_LEAN = {"torso": [0.0, 15.0, 27.5, 42.5, 70.0],
+                 "5": [[0.0, 0.0, 0.0], [-0.0067, 0.0059, 0.0146], [-0.0014, -0.0354, 0.0209], [-0.0022, -0.0466, 0.024], [-0.0025, -0.0408, 0.0251]],
+                 "2": [[0.0, 0.0, 0.0], [0.0067, 0.0059, 0.0146], [0.0014, -0.0354, 0.0209], [0.0022, -0.0466, 0.024], [0.0025, -0.0408, 0.0251]]}
 
 # Joint ids each sport's tracking provides (data.joint_ids: <sport> keeps only these). Older
 # exports can carry more (the soccer skeletons_soccer.json also has 15, 16, 35); models fine-tuned on
@@ -305,22 +329,80 @@ def reshape_offsets(layout):
     return offsets
 
 
-def reshape(points, layout):
-    """{json id: [N,3]} (any right-handed axes, z-up court or y-up) -> the same, reshaped
+def _interp_rows(x, xs, rows):
+    """[N,3]: each column of rows [K,3] interpolated at x [N] over xs [K] (np.interp: clamped at the ends)."""
+    rows = np.asarray(rows, dtype=np.float64)
+    return np.stack([np.interp(x, xs, rows[:, k]) for k in range(rows.shape[1])], axis=-1)
+
+
+def _torso_lean(points, up):
+    """[N] the mid hip -> neck lean from vertical (deg, + forward) in the hips' facing plane; up [3] the vertical."""
+    left = points["12"] - points["9"]   # right -> left hip, made horizontal
+    left = left - (left @ up)[:, None] * up
+    left = left / np.linalg.norm(left, axis=-1, keepdims=True)
+    forward = np.cross(left, up)
+    torso = points["1"] - points["8"]
+    return np.degrees(np.arctan2(np.sum(torso * forward, -1), torso @ up))
+
+
+def _rest_chest(layout):
+    """[3,3] the chest frame (_part_frame) of the rig's rest pose, rows in rig axes: the head's tables' frame."""
+    rest = _layout_rest(layout)
+    torso = rest["1"] - rest["8"]
+    return _part_frame((torso / np.linalg.norm(torso))[None], (rest["5"] - rest["2"])[None])[0]
+
+
+def _place_head(out, chest, lean, layout, face_turn):
+    """data.reshape_head (NECK_LEAN): the face points (and the head center joint) of out {json id: [N,3]} moved so
+    that the head center sits along the tracked neck direction turned by the gap at the lean [N], at its tracked
+    distance from the neck, and turned around it by face_turn of the gap; chest [N,3,3] the frames before the moves.
+    No move where a needed joint is missing (NaN)."""
+    if not all(jid in out for jid in ("1", "17", "18")):
+        return
+    neck = np.asarray(out["1"], dtype=np.float64)
+    head = (np.asarray(out["17"], dtype=np.float64) + np.asarray(out["18"], dtype=np.float64)) / 2
+
+    # step 1: the gap at each frame's lean, v1 + node_v2 - tracking (both in the chest's up / forward plane, rig axes)
+    reference, usual = _interp_rows(lean, NECK_LEAN["torso"], NECK_LEAN["35"]), _interp_rows(lean, NECK_LEAN["tracked_torso"], NECK_LEAN["tracked"])
+    gap = np.arctan2(reference[:, 2], reference[:, 1]) - np.arctan2(usual[:, 2], usual[:, 1])   # + forward
+
+    # step 2: the turns about the chest's left axis (rig +X, in the points' axes): the neck's, the face points' share
+    axis = np.einsum("nij,i->nj", chest, _rest_chest(layout) @ np.array([1.0, 0.0, 0.0]))
+    neck_turn, face = _axis_angles(axis, gap), _axis_angles(axis, face_turn * gap)
+
+    # step 3: the head center there, the face points moved with it and turned around it
+    placed = neck + np.einsum("nij,nj->ni", neck_turn, head - neck)
+    for jid in (*FACE_IDS, "35"):
+        if jid in out:
+            point = np.asarray(out[jid], dtype=np.float64)
+            moved = placed + np.einsum("nij,nj->ni", face, point - head)
+            out[jid] = np.where(np.isfinite(moved).all(-1, keepdims=True), moved, point)
+
+
+def reshape(points, layout, cfg=None):
+    """{json id: [N,3]} (any right-handed axes, z-up court or y-up: cfg's up_axis) -> the same, reshaped
     (data.reshape): each rigid part's joint moved by its offset (reshape_offsets) in its part's
     frame, scaled by mid hip -> neck: the hips (pelvis frame: left along the hips' line) with the
     legs below, the shoulders (chest frame: left along the shoulders' line) with the arms, the
     collarbones and the spine joints (chest frame) alone, the spine from the straight line onto the
     rig's rest curve (the spine bones measured on the input then have the curve's lengths: the
     spine target's, datalab-skeleton's FINETUNE.md "Spine bone lengths vs the curved target").
-    Frames from the joints before any move; no move where one of them is missing (NaN). The mid
-    hip, neck, head and face don't move."""
+    cfg (the data config): data.reshape_shoulders, the shoulders' change by torso lean on top
+    (SHOULDER_LEAN); data.reshape_head (+ data.reshape_face_turn), the head placed on the chest
+    (NECK_LEAN, after the moves). Frames and lean from the joints before any move; no move where one
+    of them is missing (NaN). The mid hip, neck (and, without data.reshape_head, the head and face)
+    don't move."""
+    cfg = cfg or {}
     point = lambda jid: np.asarray(points[jid], dtype=np.float64)
     torso = point("1") - point("8")
     length = np.linalg.norm(torso, axis=-1, keepdims=True)
     up = torso / length
     chest = _part_frame(up, point("5") - point("2"))
     pelvis = _part_frame(up, point("12") - point("9"))
+    head, shoulders = bool(cfg.get("reshape_head")), bool(cfg.get("reshape_shoulders"))
+    if head or shoulders:
+        vertical = {"z": np.array([0.0, 0.0, 1.0]), "y": np.array([0.0, 1.0, 0.0])}[cfg.get("up_axis", "z")]
+        lean = _torso_lean({jid: point(jid) for jid in ("8", "1", "9", "12")}, vertical)
     children = {}
     for jid, _, par, _, _ in layout:
         children.setdefault(par, []).append(jid)
@@ -329,10 +411,14 @@ def reshape(points, layout):
     for jid, offset in reshape_offsets(layout).items():
         frame = pelvis if jid in HIP_SIDES else chest
         move = length * np.einsum("nij,i->nj", frame, offset)
+        if shoulders and jid in SHOULDER_SIDES:   # the shoulders' change at this lean, on top of their constant offset
+            move = move + length * np.einsum("nij,ni->nj", frame, _interp_rows(lean, SHOULDER_LEAN["torso"], SHOULDER_LEAN[jid]))
         move = np.where(np.isfinite(move).all(-1, keepdims=True), move, 0.0)
         for joint in [jid] + ([] if jid in CLAVICLE_IDS or jid in SPINE_IDS else below(jid)):
             if joint in out:
                 out[joint] = np.asarray(out[joint], dtype=np.float64) + move
+    if head:
+        _place_head(out, chest, lean, layout, float(cfg.get("reshape_face_turn", 0.75)))
     return out
 
 
@@ -776,12 +862,13 @@ def track_clips(ts, ids, P, cfg, layout, tag=""):
         needed = ("8", "1", *HIP_SIDES, *SHOULDER_SIDES, *SPINE_IDS, *CLAVICLE_IDS)
         if not (set(SPINE_IDS) | set(CLAVICLE_IDS)) <= layout_ids or not all(jid in col for jid in needed):
             raise RuntimeError(f"data.reshape needs the spine and collarbone joints and {list(needed)}")
-        reshaped = reshape({jid: P[:, k] for jid, k in col.items()}, layout)
+        reshaped = reshape({jid: P[:, k] for jid, k in col.items()}, layout, cfg)
         for jid, k in col.items():
             P[:, k] = reshaped[jid]
         T = P.copy()
-        logger.info("[json] reshaped to the rig's shape (hips, shoulders, collarbones, spine); spine and "
-                    "collarbone targets per clip (build_sample)")
+        logger.info("[json] reshaped to the rig's shape (hips, shoulders, collarbones, spine"
+                    f"{', shoulders by lean' if cfg.get('reshape_shoulders') else ''}{', head on the chest' if cfg.get('reshape_head') else ''}); "
+                    "spine and collarbone targets per clip (build_sample)")
 
     # keep layout joints present in every frame; re-parent across dropped joints
     present = {jid for jid in ids if np.isfinite(P[:, col[jid]]).all()}

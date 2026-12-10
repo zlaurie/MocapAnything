@@ -22,7 +22,8 @@
 #     (which carries the head, shoulders and collarbones out along the torso with it): a per-frame shift of the whole
 #     skeleton (the fitted mid hip off the tracked one), the neck matched at full weight, the mid hip's and hips' errors
 #     along the mid hip -> neck line at HIP_ALONG of their weight (across it kept). The fitted positions keep the shift
-#     (the target's mid hip off the input's);
+#     (the target's mid hip off the input's); data.ik_fit_target_on_input_hips (read by positions_json.build_sample,
+#     not the fit: the caches stay valid) moves each frame's target back onto the input's mid hip for training;
 #   - data.ik_fit_fix_neck (needs data.ik_fit_free_hips): the neck's position error weighted by NECK_WEIGHT, so the legs
 #     can't pull it off the tracked neck: the whole length to the pelvis;
 #   - data.ik_fit_spine2_neck: the spine prior's top bone (Spine2 -> neck) towards the input's direction instead of the

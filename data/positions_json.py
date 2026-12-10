@@ -1059,10 +1059,17 @@ def build_sample(clip, cfg, t5_embed):
     position = (pos_rel / M).astype(np.float32)
     offset_a = (offsets / M * E).astype(np.float32)
     # the loss's target (curved spine): normalized like the positions, same root (the mid hip)
-    # (data.spine_target = "ik_fit": the fitted positions as they are, data/ik_fit.py)
+    # (data.spine_target = "ik_fit": the fitted positions as they are, data/ik_fit.py). With
+    # data.ik_fit_target_on_input_hips, each frame's fitted skeleton moved so that its mid hip is the
+    # input's: data.ik_fit_free_hips' shift taken back out. The model's skeleton starts at the input's
+    # mid hip (no root translation, live too), so a target off it is out of reach: the model bent the
+    # lower back to get the spine and legs there (datalab-skeleton's LOCAL.md, pose2rot_v3.3.3);
+    # the spine's and legs' shapes stay the fit's, the feet move by the shift.
     target = clip.get("targets")
     if cfg.get("reshape") and target is not None and cfg.get("spine_target") != "ik_fit":
         target = reshape_targets(target, ids, lengths, clip["layout"], cfg)
+    if target is not None and cfg.get("spine_target") == "ik_fit" and cfg.get("ik_fit_target_on_input_hips"):
+        target = target - target[:, :1] + P[:, :1]
     target_position = position if target is None else ((target - P[:, :1]) / M).astype(np.float32)
 
     edge_rel, topo_rel = create_topology_edge_relations(parents, max_path_len=5)

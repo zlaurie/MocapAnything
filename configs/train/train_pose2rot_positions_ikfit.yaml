@@ -102,6 +102,7 @@ data:
   ik_fit_free_hips: true    # the fit: the pelvis takes the torso length the tracker loses on bends (P2R_IKFIT_FREE_HIPS)
   ik_fit_fix_neck: true     # the fit: the neck on the tracked one (P2R_IKFIT_FIX_NECK; needs ik_fit_free_hips)
   ik_fit_spine2_neck: spread   # the fit: the spine prior's Spine2 -> neck from the input, spread up the chain (P2R_IKFIT_SPINE2_NECK)
+  ik_fit_target_on_input_hips: true   # the training target moved back onto the input's mid hip (free hips' shift out; positions_json.build_sample; not the fit)
   # bones of the direction term ("parent-child" json ids): spine chain, legs, collarbones, arms, neck -> head center.
   # Not the hand points (25-28) nor the face (0, 15-18): short, noisy bones the division by the length
   # would turn into large angles; nor the hip bones 8-9 / 8-12: the tracking and the rig's rest pose

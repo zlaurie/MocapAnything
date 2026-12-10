@@ -153,6 +153,22 @@ NECK_LEAN = {"torso": [1.6, 15.0, 25.4, 43.3, 50.6],
              "tracked_torso": [2.9, 15.4, 25.5, 42.2, 51.3],
              "tracked": [[0.0, 0.976, 0.2177], [0.0, 0.9972, -0.0746], [0.0, 0.9657, -0.2597], [0.0, 0.8975, -0.4409], [0.0, 0.88, -0.475]]}
 FACE_IDS = ("0", "15", "16", "17", "18")   # nose, eyes, ears (the head center from the ears)
+# data.neck_bones (with data.reshape; datalab-skeleton's gbl.config["P2R_NECK_BONES"], its FINETUNE_IKFIT.md "The neck on
+# bends with the gaze kept"; meant with data.reshape_head off): the tracker keeps the head nearly upright on bends while
+# the chest leans, and with one bone from the neck to the head center that tilt is all at the neck's base. The rig's
+# Neck1 / Neck2 (json 36 / 37, never tracked) are added between the json neck and the head center (get_layout: only
+# then, the face points' rest directions unchanged), placed after the reshaping (neck_bone_points) as
+# datalab-skeleton's P2R_NECK_SPLIT poses them after its model: the neck's turn on Spine2 cut in equal parts on Neck,
+# Neck1 and Neck2; the head center at the chain's end, the face points moved with it (not turned: the tracked gaze).
+# The rig's rotations of Neck1 / Neck2 are theirs (to_rig_rotations; not in MIXAMO_MAP: other rigs lack them). As
+# datalab-skeleton's processes/p_pose2rot_pre/neck.py and src/pose2rot/layout/neck.py.
+NECK_BONES = {"36": "Neck1", "37": "Neck2"}   # json id -> rig joint, in chain order
+NECK_IDS = tuple(NECK_BONES)
+NECK_SOURCES = ("33", "1", *CLAVICLE_IDS, "17", "18")   # Spine2, its children (json neck, collarbones), the ears
+NECK_CHEST = ("1", *CLAVICLE_IDS)   # Spine2's children: its turn
+# The head center's rest position with the neck bones, from the json neck: shares of the rig's hips -> json neck (up,
+# forward); datalab-skeleton's json rig without them (its calibration), fixed: its layout/neck.py HEAD_CENTER, the same.
+HEAD_CENTER = (0.2689, 0.0415)
 # data.reshape_shoulders (with data.reshape; datalab-skeleton's gbl.config["P2R_RESHAPE_SHOULDERS"]): the shoulders (and
 # the arms below them) moved further by torso lean. The tracker's neck point is locked to the shoulders, so the tracking
 # never shows them dropping and rolling forward on bends as a body does: the change of each arm joint around the json
@@ -651,6 +667,9 @@ def to_rig_rotations(rot6d, clip, rig):
         G[:, j] = M[:, j] if p < 0 else G[:, p] @ M[:, j]
     owner = {rig["idx"][rig["map"][jid][0]]: k for k, jid in enumerate(clip["ids"])
              if rig["map"].get(jid, (None,))[0]}
+    if set(NECK_IDS) <= set(clip["ids"]):   # data.neck_bones: Neck1 / Neck2 theirs, the json neck's bone the rig's Neck
+        owner.update({rig["idx"][bone]: clip["ids"].index(jid) for jid, bone in NECK_BONES.items()})
+        owner[rig["idx"][rig["map"]["1"][1]]] = clip["ids"].index("1")
     T, R = len(M), len(rig["names"])
     Ga, La = np.zeros((T, R, 3, 3)), np.zeros((T, R, 3, 3))
     for a, p in enumerate(rig["parents"]):
@@ -751,7 +770,88 @@ def get_layout(cfg, rig):
     layout = [tuple(x) + (None,) * (5 - len(x)) for x in layout]  # (id, name, parent[, rest_dir[, fold]])
     if rig is not None:
         layout = _layout_on_rig(layout, rig)
+    if cfg.get("neck_bones"):
+        if rig is None or not set(CLAVICLE_IDS) <= {jid for jid, *_ in layout}:
+            raise RuntimeError("data.neck_bones needs data.rig_bvh and the collarbone joints")
+        layout = _add_neck_bones(layout, rig)
     return layout
+
+
+def _add_neck_bones(layout, rig):
+    """layout (after _layout_on_rig) with the neck bones (data.neck_bones) inserted before the head center, which hangs
+    from Neck2: their directions the rig's offsets json neck -> Neck1 -> Neck2, then Neck2 -> the head center at
+    HEAD_CENTER. The face points keep theirs (taken without the neck bones)."""
+    neck = _json_neck_position(rig)
+    up, forward = HEAD_CENTER
+    center = neck + np.linalg.norm(neck - rig["rest"][rig["idx"][rig["map"]["8"][1]]]) * np.array([0.0, up, forward])
+    chain = [neck, *(rig["rest"][rig["idx"][bone]] for bone in NECK_BONES.values()), center]
+    parents = ["1", *NECK_IDS]
+    out = []
+    for jid, name, par, d, f in layout:
+        if jid == "35":
+            out += [(nid, bone, parent, tuple(chain[k + 1] - chain[k]), None)
+                    for k, (nid, bone, parent) in enumerate(zip(NECK_IDS, NECK_BONES.values(), parents))]
+            par, d = NECK_IDS[-1], tuple(chain[-1] - chain[-2])
+        out.append((jid, name, par, d, f))
+    return out
+
+
+def _kabsch_batch(src, dst):
+    """Rotations R [N,3,3] minimizing sum |R src_i - dst_i|^2, src [K,3] (the same for all), dst [N,K,3]."""
+    U, _, Vt = np.linalg.svd(np.einsum("ki,nkj->nij", src, dst))
+    V, Ut = np.swapaxes(Vt, -1, -2), np.swapaxes(U, -1, -2)
+    d = np.sign(np.linalg.det(V @ Ut))
+    return V @ (np.eye(3) * np.stack([np.ones_like(d), np.ones_like(d), d], -1)[:, None, :]) @ Ut
+
+
+def _turn_power(R, t):
+    """Rotations [N,3,3] by t times the angle of R [N,3,3] (same axis; angles below 180 deg)."""
+    v = np.stack([R[:, 2, 1] - R[:, 1, 2], R[:, 0, 2] - R[:, 2, 0], R[:, 1, 0] - R[:, 0, 1]], -1)   # 2 sin(angle) axis
+    angle = np.arctan2(np.linalg.norm(v, axis=-1) / 2, (np.trace(R, axis1=1, axis2=2) - 1) / 2)
+    axis = v / np.maximum(np.linalg.norm(v, axis=-1, keepdims=True), 1e-12)
+    return _axis_angles(axis, t * angle)
+
+
+def neck_bone_points(points, layout):
+    """data.neck_bones: {json id: [N,3]} (any right-handed axes, those of points, e.g. the reshaped input; NECK_SOURCES
+    needed) -> ({neck bone id: [N,3]}, move [N,3]: the head center's and face points' move). NaN where a source is
+    missing. layout: get_layout's with the neck bones (the rig's rest chain).
+      - Spine2's turn: the best fit of its children's rest offsets (json neck, collarbones) onto the tracked ones;
+      - the neck's turn: the json neck -> head center line from its rest direction on Spine2, its twist Spine2's;
+      - the neck's turn relative to Spine2 cut in equal parts on Neck, Neck1, Neck2 (in the rest pose's axes); the json
+        bones along the chain's rest offsets turned by them, scaled by the frame's neck -> head center over the rig's;
+      - the head center (the ears' midpoint) moved to the chain's end."""
+    rest = _layout_rest(layout)
+    chain = [rest[jid] for jid in ("1", *NECK_IDS, "35")]
+    offsets = [b - a for a, b in zip(chain[:-1], chain[1:])]
+    line = rest["35"] - rest["1"]
+    unit = lambda v: v / np.linalg.norm(v, axis=-1, keepdims=True)
+    point = lambda jid: np.asarray(points[jid], dtype=np.float64)
+    neck, center = point("1"), (point("17") + point("18")) / 2
+    tracked = np.stack([point(jid) - point("33") for jid in NECK_CHEST], axis=1)   # [N,3,3]
+    ok = np.isfinite(tracked).all(axis=(1, 2)) & np.isfinite(center).all(-1)
+
+    # step 1: Spine2's turn (rig axes -> the points' axes), then the neck's, its twist Spine2's
+    spine2_turn = np.tile(np.eye(3), (len(neck), 1, 1))
+    spine2_turn[ok] = _kabsch_batch(unit(np.array([rest[jid] - rest["33"] for jid in NECK_CHEST])), unit(tracked[ok]))
+    neck_turn = spine2_turn.copy()
+    neck_turn[ok] = _swings(spine2_turn[ok] @ line, center[ok] - neck[ok]) @ spine2_turn[ok]
+
+    # step 2: the neck's turn on Spine2, one part per bone (Neck, Neck1, Neck2); each bone's turn (rest -> posed)
+    part = _turn_power(np.swapaxes(spine2_turn, -1, -2) @ neck_turn, 1 / len(offsets))
+    turns, turn = [], spine2_turn
+    for _ in offsets:
+        turn = turn @ part
+        turns.append(turn)
+
+    # step 3: the chain posed at the frame's scale
+    scale = np.linalg.norm(center - neck, axis=-1, keepdims=True) / np.linalg.norm(line)
+    position, out = neck, {}
+    for jid, turn, offset in zip((*NECK_IDS, "35"), turns, offsets):
+        position = position + scale * (turn @ offset)
+        out[jid] = np.where(ok[:, None], position, np.nan)
+    move = out.pop("35") - center
+    return out, move
 
 def load_positions_json(cfg, rig=None):
     """Returns a list of clips: ids, names, parents, rest_dirs, fold, positions [T,J,3] (y-up, meters),
@@ -865,9 +965,23 @@ def track_clips(ts, ids, P, cfg, layout, tag=""):
         reshaped = reshape({jid: P[:, k] for jid, k in col.items()}, layout, cfg)
         for jid, k in col.items():
             P[:, k] = reshaped[jid]
+        if cfg.get("neck_bones"):   # Neck1 / Neck2 on the reshaped Spine2, neck and head center (neck_bone_points)
+            if not all(jid in col for jid in NECK_SOURCES) or not set(NECK_IDS) <= layout_ids:
+                raise RuntimeError(f"data.neck_bones needs {list(NECK_SOURCES)} (and get_layout's neck bones)")
+            bones, move = neck_bone_points({jid: P[:, k] for jid, k in col.items()}, layout)
+            for jid in NECK_IDS:
+                if jid not in col:
+                    col[jid] = len(ids)
+                    ids = ids + [jid]
+                    P = np.concatenate([P, np.full_like(P[:, :1], np.nan)], axis=1)
+                P[:, col[jid]] = bones[jid]
+            for jid in ("35", *FACE_IDS):
+                if jid in col:
+                    P[:, col[jid]] = P[:, col[jid]] + move
         T = P.copy()
         logger.info("[json] reshaped to the rig's shape (hips, shoulders, collarbones, spine"
-                    f"{', shoulders by lean' if cfg.get('reshape_shoulders') else ''}{', head on the chest' if cfg.get('reshape_head') else ''}); "
+                    f"{', shoulders by lean' if cfg.get('reshape_shoulders') else ''}{', head on the chest' if cfg.get('reshape_head') else ''}"
+                    f"{', neck bones' if cfg.get('neck_bones') else ''}); "
                     "spine and collarbone targets per clip (build_sample)")
 
     # keep layout joints present in every frame; re-parent across dropped joints

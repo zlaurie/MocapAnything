@@ -7,7 +7,7 @@
 # weights put it. The terms:
 #   - positions (cm): every joint; the neck's error along the mid hip -> neck line at NECK_ALONG of
 #     its weight (the tracker's torso length is off on leans, its direction isn't); the joints of
-#     RELATIVE by their offset from their anchor: the head, face, shoulders and collarbones from the
+#     RELATIVE by their offset from their anchor: the head, face, shoulders, collarbones and neck bones (RELATIVE_NECK) from the
 #     neck, the elbows from their shoulder, so they move with the neck when it takes the torso's
 #     length back (matched in place, the neck got ahead of the shoulders, held back by the arms,
 #     and the head bone tipped back to reach a head left behind); the wrists stay matched in place;
@@ -40,12 +40,14 @@ import os
 import numpy as np
 import torch
 
-from data.positions_json import SPINE_IDS, _axis_angles, _spine_rest, clip_lengths, solve_frame_rotations, spine_curved
+from data.positions_json import NECK_IDS, SPINE_IDS, _axis_angles, _spine_rest, clip_lengths, solve_frame_rotations, spine_curved
 from utils.transforms3d import rotation_6d_to_matrix
 
 NECK_ALONG = 0.1     # weight of the neck's error along the torso line
 # joint: anchor, the joint's error measured from its anchor's (the anchor's own error, not its offset)
 RELATIVE = {**{jid: "1" for jid in ("35", "0", "15", "16", "17", "18", "2", "5", "29", "30")}, "3": "2", "6": "5"}
+# the neck bones (data.neck_bones) with the head: from the neck (apart from RELATIVE: its hash names the earlier caches)
+RELATIVE_NECK = {jid: "1" for jid in NECK_IDS}
 SPINE_PRIOR = 1.0    # weight of the spine directions' term (x10 cm)
 SMOOTH = 1.0         # weight of the acceleration term at frame stride 1 (divided by the stride^4)
 STEPS, LR = 600, 0.01
@@ -61,7 +63,7 @@ DATA_KEYS = ("layout", "joint_ids", "up_axis", "min_frames", "frame_stride", "dr
 
 
 # the data settings added later: in the hash only when on (the earlier caches stay valid)
-OPTIONAL_KEYS = ("reshape_head", "reshape_face_turn", "reshape_shoulders", "ik_fit_free_hips", "ik_fit_fix_neck", "ik_fit_spine2_neck")
+OPTIONAL_KEYS = ("reshape_head", "reshape_face_turn", "reshape_shoulders", "ik_fit_free_hips", "ik_fit_fix_neck", "ik_fit_spine2_neck", "neck_bones")
 
 
 def fit_options(cfg):
@@ -188,7 +190,7 @@ def _fit_batch(clips, cfg, device):
     neck = at["1"]
     relative = torch.zeros(len(ids), 1, device=device)   # 1 on the joints whose error is measured from their anchor
     anchor = torch.arange(len(ids), device=device)
-    for jid, anchor_id in RELATIVE.items():
+    for jid, anchor_id in {**RELATIVE, **RELATIVE_NECK}.items():
         if jid in at and anchor_id in at:
             relative[at[jid]], anchor[at[jid]] = 1.0, at[anchor_id]
     torso_dir = target[:, neck] / target[:, neck].norm(dim=-1, keepdim=True)

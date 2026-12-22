@@ -17,6 +17,7 @@
 import json
 import os
 import sys
+from collections import deque
 
 import numpy as np
 import torch
@@ -169,6 +170,47 @@ NECK_CHEST = ("1", *CLAVICLE_IDS)   # Spine2's children: its turn
 # The head center's rest position with the neck bones, from the json neck: shares of the rig's hips -> json neck (up,
 # forward); datalab-skeleton's json rig without them (its calibration), fixed: its layout/neck.py HEAD_CENTER, the same.
 HEAD_CENTER = (0.2689, 0.0415)
+# data.fingers (needs data.rig_bvh and the collarbone joints; datalab-skeleton's gbl.config["P2R_FINGERS"], its
+# src/pose2rot/FINGERS.md, run 1: no racket grip): the rig's finger joints, never tracked, put on each tracked hand
+# (finger_points, after the reshaping) with a hand pose; the model poses the rig's finger bones (to_rig_rotations: not
+# in MIXAMO_MAP, other rigs lack them). Layout (get_layout, only then): each finger's four joints from the knuckle (1)
+# to the tip (4) hanging from the hand, after its two points (the right hand's, then the left's), at the rig's rest;
+# bones 1-3 under the stream's ids for those bones (the pose-converter's), but the thumb and pinky knuckles (65-68:
+# 25-28 are the tracked hand points) and the tips (69-78). Names not the rig's (25-28 have LeftHandIndex1 / ...Pinky1).
+# The pose, per hand and frame, the rig's finger bones' local rotations blended from three (HAND_POSES): "idle" (the
+# arm along the body, standing), "walk" (the grouped hand: walking, or the arm away from the body), "run" (the fist).
+# The grouped weight (idle -> walk) is the larger of the arm's (the shoulder -> wrist line's angle from the torso's
+# down, neck -> mid hip: idle up to ARM_DOWN_DEG, walk from ARM_RAISED_DEG) and the walking one (the speed, 0 -> the
+# file's walking speed); the fist weight (walk -> run) from the walking speed to the running one. The speed: the mid
+# hip's, horizontal, over the past SPEED_WINDOW_MS only (no look-ahead, as live). Each weight moves at most
+# WEIGHT_RATE per second, frame by frame over the track (a gap over the window starts over, at that frame's weights).
+# The hand's turn from the rest pose: the best fit of its two points' rest directions (and their normal) onto the
+# tracked ones; the joints by forward kinematics from the tracked wrist on the rig's offsets at FINGER_TORSO's scale.
+# As datalab-skeleton's processes/p_pose2rot_pre/fingers.py (frame by frame there), the same numbers.
+FINGER_JOINTS = {   # hand -> (side, {finger: json ids 1-4}), in layout order
+    "4": ("Right", {"Thumb": ("67", "40", "41", "74"), "Index": ("45", "46", "47", "75"), "Middle": ("51", "52", "53", "76"),
+                    "Ring": ("57", "58", "59", "77"), "Pinky": ("68", "63", "64", "78")}),
+    "7": ("Left", {"Thumb": ("65", "38", "39", "69"), "Index": ("42", "43", "44", "70"), "Middle": ("48", "49", "50", "71"),
+                   "Ring": ("54", "55", "56", "72"), "Pinky": ("66", "60", "61", "73")}),
+}
+FINGER_BONES = {jid: f"{side}Hand{finger}{k + 1}" for side, fingers in FINGER_JOINTS.values()
+                for finger, ids in fingers.items() for k, jid in enumerate(ids)}   # json id -> the rig's joint at it
+FINGER_IDS = tuple(FINGER_BONES)
+FINGER_ROTATIONS = {jid: bone for jid, bone in FINGER_BONES.items() if not bone.endswith("4")}   # the tips: a position only
+FINGER_SOURCES = ("8", "1", "5", "7", "25", "26", "2", "4", "27", "28")
+HAND_POINTS = {"7": ("25", "26"), "4": ("27", "28")}   # each hand's two tracked points
+HAND_SHOULDERS = {"7": "5", "4": "2"}
+HAND_BONES = {"7": "LeftHand", "4": "RightHand"}   # the rig's (HAND_POSES' rest_global)
+# the poses (datalab-skeleton's src/joints/rigs/avatar_hand_poses.json, copied: made by its
+# src/pose2rot/tools/hand_poses_from_mixamo.py from Mixamo clips on the avatar): {"speeds": {"walk", "run"} (m/s),
+# "poses": {name: {bone: [x, y, z, w]}} the rig's local rotations (rest included, y-up), "rest_global": {bone: [x, y, z,
+# w]} the rig's rest global rotations (the BVH has offsets only)}
+HAND_POSES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "avatar_hand_poses.json")
+FINGER_TORSO = 0.591    # the fingers' scale: the rig's hips -> json neck at this length (m; datalab-skeleton's calibration "8-1")
+SPEED_WINDOW_MS = 500   # the speed's past window
+WEIGHT_RATE = 2.0       # a weight's largest change per second
+ARM_DOWN_DEG = 25.0     # the arm's angle from the body up to which the hand is idle
+ARM_RAISED_DEG = 40.0   # ... from which it is grouped (the walk pose)
 # data.reshape_shoulders (with data.reshape; datalab-skeleton's gbl.config["P2R_RESHAPE_SHOULDERS"]): the shoulders (and
 # the arms below them) moved further by torso lean. The tracker's neck point is locked to the shoulders, so the tracking
 # never shows them dropping and rolling forward on bends as a body does: the change of each arm joint around the json
@@ -670,6 +712,8 @@ def to_rig_rotations(rot6d, clip, rig):
     if set(NECK_IDS) <= set(clip["ids"]):   # data.neck_bones: Neck1 / Neck2 theirs, the json neck's bone the rig's Neck
         owner.update({rig["idx"][bone]: clip["ids"].index(jid) for jid, bone in NECK_BONES.items()})
         owner[rig["idx"][rig["map"]["1"][1]]] = clip["ids"].index("1")
+    if set(FINGER_IDS) <= set(clip["ids"]):   # data.fingers: the finger bones 1-3 theirs
+        owner.update({rig["idx"][bone]: clip["ids"].index(jid) for jid, bone in FINGER_ROTATIONS.items()})
     T, R = len(M), len(rig["names"])
     Ga, La = np.zeros((T, R, 3, 3)), np.zeros((T, R, 3, 3))
     for a, p in enumerate(rig["parents"]):
@@ -774,7 +818,32 @@ def get_layout(cfg, rig):
         if rig is None or not set(CLAVICLE_IDS) <= {jid for jid, *_ in layout}:
             raise RuntimeError("data.neck_bones needs data.rig_bvh and the collarbone joints")
         layout = _add_neck_bones(layout, rig)
+    if cfg.get("fingers"):
+        if rig is None or not set(CLAVICLE_IDS) <= {jid for jid, *_ in layout}:
+            raise RuntimeError("data.fingers needs data.rig_bvh and the collarbone joints (the json neck: the scale)")
+        layout = _add_fingers(layout, rig)
     return layout
+
+
+def _add_fingers(layout, rig):
+    """layout (after _layout_on_rig) with the finger joints (data.fingers) after each hand's two points, their
+    directions the rig's offsets (hand -> knuckle -> ... -> tip)."""
+    missing = sorted(bone for bone in FINGER_BONES.values() if bone not in rig["idx"])
+    if missing:
+        raise RuntimeError(f"data.fingers: rig joints missing from {rig['names'][:1]}...: {missing}")
+    at = lambda bone: rig["rest"][rig["idx"][bone]]
+    out = []
+    for row in layout:
+        out.append(row)
+        for hand, (side, fingers) in FINGER_JOINTS.items():
+            if row[0] != HAND_POINTS[hand][-1]:
+                continue
+            for finger, ids in fingers.items():
+                parent, parent_bone = hand, rig["map"][hand][1]
+                for k, jid in enumerate(ids):
+                    out.append((jid, f"{side}{finger}{k + 1}", parent, tuple(at(FINGER_BONES[jid]) - at(parent_bone)), None))
+                    parent, parent_bone = jid, FINGER_BONES[jid]
+    return out
 
 
 def _add_neck_bones(layout, rig):
@@ -852,6 +921,124 @@ def neck_bone_points(points, layout):
         out[jid] = np.where(ok[:, None], position, np.nan)
     move = out.pop("35") - center
     return out, move
+
+def _quat_matrices(q):
+    """[..., 4] quaternions (x, y, z, w) -> [..., 3, 3]."""
+    q = np.asarray(q, dtype=np.float64)
+    x, y, z, w = np.moveaxis(q / np.linalg.norm(q, axis=-1, keepdims=True), -1, 0)
+    return np.stack([np.stack([1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)], -1),
+                     np.stack([2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)], -1),
+                     np.stack([2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)], -1)], -2)
+
+
+def _slerp(start, end, share):
+    """[..., 4] unit quaternions from start towards end (signs aligned) by share ([..., 1], 0..1)."""
+    angle = np.arccos(np.clip(np.sum(start * end, axis=-1, keepdims=True), -1.0, 1.0))
+    sin = np.sin(angle)
+    small = sin < 1e-6   # nearly the same rotation: linear is exact enough
+    weight_start = np.where(small, 1.0 - share, np.sin((1.0 - share) * angle) / np.where(small, 1.0, sin))
+    weight_end = np.where(small, share, np.sin(share * angle) / np.where(small, 1.0, sin))
+    out = weight_start * start + weight_end * end
+    return out / np.linalg.norm(out, axis=-1, keepdims=True)
+
+
+def _aligned(quats, reference):
+    """quats with the signs of reference ([..., 4]): the blend between them goes the short way round."""
+    return quats * np.sign(np.sum(quats * reference, axis=-1, keepdims=True))
+
+
+def _towards(current, target, elapsed):
+    """current moved towards target by WEIGHT_RATE * elapsed (s) at most; target itself without a current."""
+    if current is None:
+        return target
+    step = WEIGHT_RATE * elapsed
+    return current + float(np.clip(target - current, -step, step))
+
+
+def _hand_weights(ts, point, ok, walk_speed, run_speed):
+    """data.fingers: per frame of a track (ts [N] ms, sorted; point {json id: [N,3]} y-up; ok [N] the frames with every
+    source) the grouped weight per hand ({hand: [N]}) and the fist weight ([N]), frame by frame as live (the speed
+    over the past window, the rates; a gap over the window starts over). 0 on the frames not ok."""
+    grouped, fist = {hand: np.zeros(len(ts)) for hand in HAND_POINTS}, np.zeros(len(ts))
+    history, last, fist_weight, grouped_weight = deque(), None, None, {}
+    for i in np.flatnonzero(ok):
+        timestamp = int(ts[i])
+        if last is None or timestamp - last > SPEED_WINDOW_MS:   # first frame, or a gap: start over
+            history, last, fist_weight, grouped_weight = deque(), timestamp, None, {}
+
+        # step 1: the speed (mid hip, horizontal: y-up's x and z) over the past window
+        history.append((timestamp, point["8"][i][[0, 2]]))
+        while history[0][0] < timestamp - SPEED_WINDOW_MS:
+            history.popleft()
+        window = (timestamp - history[0][0]) / 1000.0
+        speed = np.linalg.norm(history[-1][1] - history[0][1]) / window if window > 0 else 0.0
+
+        # step 2: the walking and running weights, the fist's moved at WEIGHT_RATE at most
+        walking = float(np.clip(speed / walk_speed, 0.0, 1.0))
+        running = float(np.clip((speed - walk_speed) / (run_speed - walk_speed), 0.0, 1.0))
+        elapsed = max(timestamp - last, 0) / 1000.0
+        fist_weight = _towards(fist_weight, running, elapsed)
+        fist[i], last = fist_weight, timestamp
+
+        # step 3: per hand, the arm's weight (shoulder -> wrist from the torso's down), the larger with the walking one
+        down = point["8"][i] - point["1"][i]
+        for hand, shoulder in HAND_SHOULDERS.items():
+            arm = point[hand][i] - point[shoulder][i]
+            angle = np.degrees(np.arccos(np.clip(arm @ down / np.linalg.norm(arm) / np.linalg.norm(down), -1.0, 1.0)))
+            raised = float(np.clip((angle - ARM_DOWN_DEG) / (ARM_RAISED_DEG - ARM_DOWN_DEG), 0.0, 1.0))
+            grouped_weight[hand] = _towards(grouped_weight.get(hand), max(raised, walking), elapsed)
+            grouped[hand][i] = grouped_weight[hand]
+    return grouped, fist
+
+
+def finger_points(ts, points, layout, up_axis, poses_path=HAND_POSES):
+    """data.fingers: one track's ts [N] (ms, sorted) and {json id: [N,3]} (the file's axes, up_axis; FINGER_SOURCES
+    needed: the reshaped input with data.reshape) -> {finger id: [N,3]} (the same axes), NaN where a source is missing.
+    layout: get_layout's with the fingers (the hand points' rest directions, the rig's finger offsets and json neck)."""
+    with open(poses_path) as f:
+        poses = json.load(f)
+    point = {jid: _to_y_up(np.asarray(points[jid], dtype=np.float64), up_axis) for jid in FINGER_SOURCES}
+    ok = np.all([np.isfinite(p).all(-1) for p in point.values()], axis=0)
+    rest = _layout_rest(layout)
+    parents = {jid: par for jid, _, par, *_ in layout}
+    out = {jid: np.full((len(ts), 3), np.nan) for jid in FINGER_IDS}
+    if not ok.any():
+        return out
+
+    # step 1: the weights; the poses per rotated finger bone, the walk's signs on the idle's; the rest rotations; the
+    # scale (metres per rig unit: the rig's hips -> json neck at FINGER_TORSO)
+    grouped, fist = _hand_weights(ts, point, ok, poses["speeds"]["walk"], poses["speeds"]["run"])
+    quats = lambda name: np.array([poses["poses"][name][bone] for bone in FINGER_ROTATIONS.values()], dtype=np.float64)
+    idle, run = quats("idle"), quats("run")
+    walk = _aligned(quats("walk"), idle)
+    rest_global = {bone: _quat_matrices(q) for bone, q in poses["rest_global"].items()}
+    scale = FINGER_TORSO / np.linalg.norm(rest["1"] - rest["8"])
+    fist = fist[ok][:, None, None]
+
+    # step 2: per hand, its pose (idle -> walk by its grouped weight, then -> run by the fist weight), its turn from the
+    # rest pose (rig axes -> y-up: the fit of its points' rest directions onto the tracked ones), then the finger joints
+    # by forward kinematics from the wrist, each bone turned from the rest pose by rest_global[parent] local rest_global^T
+    for hand, (_, fingers) in FINGER_JOINTS.items():
+        blend = _slerp(idle[None], walk[None], grouped[hand][ok][:, None, None])
+        local = dict(zip(FINGER_ROTATIONS, np.moveaxis(_quat_matrices(_slerp(blend, _aligned(run[None], blend), fist)), 1, 0)))
+        rest_points = np.array([rest[jid] - rest[hand] for jid in HAND_POINTS[hand]])
+        tracked = np.stack([point[jid][ok] - point[hand][ok] for jid in HAND_POINTS[hand]], 1)
+        with_normal = lambda v: np.concatenate([v, np.cross(v[..., 0, :], v[..., 1, :])[..., None, :]], -2)
+        unit = lambda v: v / np.linalg.norm(v, axis=-1, keepdims=True)
+        turn = {hand: _kabsch_batch(unit(with_normal(rest_points)), unit(with_normal(tracked)))}
+        position = {hand: point[hand][ok]}
+        for ids in fingers.values():
+            for jid in ids:
+                parent = parents[jid]
+                parent_bone = HAND_BONES[hand] if parent == hand else FINGER_BONES[parent]
+                offset = rest[jid] - rest[parent]   # the rig's (_add_fingers)
+                position[jid] = position[parent] + scale * np.einsum("nij,j->ni", turn[parent], offset)
+                if jid in local:
+                    bone = FINGER_BONES[jid]
+                    turn[jid] = turn[parent] @ rest_global[parent_bone] @ local[jid] @ rest_global[bone].T
+                out[jid][ok] = _from_y_up(position[jid], up_axis)
+    return out
+
 
 def load_positions_json(cfg, rig=None):
     """Returns a list of clips: ids, names, parents, rest_dirs, fold, positions [T,J,3] (y-up, meters),
@@ -983,6 +1170,23 @@ def track_clips(ts, ids, P, cfg, layout, tag=""):
                     f"{', shoulders by lean' if cfg.get('reshape_shoulders') else ''}{', head on the chest' if cfg.get('reshape_head') else ''}"
                     f"{', neck bones' if cfg.get('neck_bones') else ''}); "
                     "spine and collarbone targets per clip (build_sample)")
+
+    # data.fingers: the finger joints on each hand (finger_points; after the reshaping), the target's the same
+    if set(FINGER_IDS) <= layout_ids:
+        if not all(jid in col for jid in FINGER_SOURCES):
+            raise RuntimeError(f"data.fingers needs {list(FINGER_SOURCES)}")
+        fingers = finger_points(ts, {jid: P[:, col[jid]] for jid in FINGER_SOURCES}, layout, cfg.get("up_axis", "z"))
+        for jid in FINGER_IDS:
+            if jid not in col:
+                col[jid] = len(ids)
+                ids = ids + [jid]
+                P = np.concatenate([P, np.full_like(P[:, :1], np.nan)], axis=1)
+                if T is not None:
+                    T = np.concatenate([T, np.full_like(T[:, :1], np.nan)], axis=1)
+            P[:, col[jid]] = fingers[jid]
+            if T is not None:
+                T[:, col[jid]] = fingers[jid]
+        logger.info(f"[json] finger joints on the hands ({len(FINGER_IDS)}, hand poses {os.path.basename(HAND_POSES)})")
 
     # keep layout joints present in every frame; re-parent across dropped joints
     present = {jid for jid in ids if np.isfinite(P[:, col[jid]]).all()}

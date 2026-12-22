@@ -16,7 +16,10 @@
 #   - smoothness: the joints' acceleration over the clip's frames (cm per frame^2), SMOOTH divided by
 #     data.frame_stride^4: per kept frame the same motion has stride^2 the acceleration, so the
 #     weight set at stride 1 (the prototype) keeps its balance with the positions (undivided, the
-#     term cut across the fast hands' arc at stride 2).
+#     term cut across the fast hands' arc at stride 2);
+#   - the finger joints (data.fingers) out of every term: their rotations stay the starting solve's (positions_json's
+#     finger_points bend), so they land on the fitted hand as the rule posed them on the tracked one (matched like the
+#     others, the fit bent them: datalab-skeleton's FINGERS.md "The fit"); the joint means over the other joints.
 # Options (the data config, each off when absent; datalab-skeleton's gbl.config P2R_IKFIT_*, its FINETUNE_IKFIT.md):
 #   - data.ik_fit_free_hips: the pelvis takes back the torso length the tracker loses on bends, instead of the neck
 #     (which carries the head, shoulders and collarbones out along the torso with it): a per-frame shift of the whole
@@ -40,7 +43,7 @@ import os
 import numpy as np
 import torch
 
-from data.positions_json import NECK_IDS, SPINE_IDS, _axis_angles, _spine_rest, clip_lengths, solve_frame_rotations, spine_curved
+from data.positions_json import FINGER_IDS, NECK_IDS, SPINE_IDS, _axis_angles, _spine_rest, clip_lengths, solve_frame_rotations, spine_curved
 from utils.transforms3d import rotation_6d_to_matrix
 
 NECK_ALONG = 0.1     # weight of the neck's error along the torso line
@@ -63,7 +66,8 @@ DATA_KEYS = ("layout", "joint_ids", "up_axis", "min_frames", "frame_stride", "dr
 
 
 # the data settings added later: in the hash only when on (the earlier caches stay valid)
-OPTIONAL_KEYS = ("reshape_head", "reshape_face_turn", "reshape_shoulders", "ik_fit_free_hips", "ik_fit_fix_neck", "ik_fit_spine2_neck", "neck_bones")
+OPTIONAL_KEYS = ("reshape_head", "reshape_face_turn", "reshape_shoulders", "ik_fit_free_hips", "ik_fit_fix_neck", "ik_fit_spine2_neck", "neck_bones",
+                 "fingers")
 
 
 def fit_options(cfg):
@@ -198,6 +202,12 @@ def _fit_batch(clips, cfg, device):
     weight = torch.ones(len(ids), 1, device=device)   # per joint, on its position error
     if fix_neck:
         weight[neck] = NECK_WEIGHT
+    moving = torch.ones(len(ids), 1, device=device)   # 0 on the finger joints: out of the fit
+    for jid in FINGER_IDS:
+        if jid in at:
+            moving[at[jid]] = 0.0
+    weight = weight * moving
+    per_joint = len(ids) / float(moving.sum())   # the joint means over the fitted joints only (1 without fingers)
     parameters = [rot6d]
     if free_hips:   # the skeleton's shift (y-up), the weights of the errors along the torso line per joint
         shift = torch.nn.Parameter(torch.zeros(len(target), 1, 3, device=device))
@@ -221,13 +231,13 @@ def _fit_batch(clips, cfg, device):
         else:
             along = (error[:, neck] * torso_dir).sum(-1, keepdim=True) * torso_dir
             error = torch.cat([error[:, :neck], (error[:, neck] - along + NECK_ALONG ** 0.5 * along)[:, None], error[:, neck + 1:]], 1)
-        loss = (weight * error).pow(2).sum(-1).mean()
+        loss = (weight * error).pow(2).sum(-1).mean() * per_joint
         if spine:
             bones = torch.stack([pos[:, c] - pos[:, parents[c]] for c in spine_children], 1)
             loss = loss + SPINE_PRIOR * (10 * (bones / bones.norm(dim=-1, keepdim=True) - prior)).pow(2).sum(-1).mean()
         if triples is not None:
-            accel = 100 * (pos[triples[:, 2]] - 2 * pos[triples[:, 1]] + pos[triples[:, 0]])
-            loss = loss + smooth * accel.pow(2).sum(-1).mean() * len(triples) / len(pos)
+            accel = moving * 100 * (pos[triples[:, 2]] - 2 * pos[triples[:, 1]] + pos[triples[:, 0]])
+            loss = loss + smooth * accel.pow(2).sum(-1).mean() * per_joint * len(triples) / len(pos)
         optimiser.zero_grad()
         loss.backward()
         optimiser.step()

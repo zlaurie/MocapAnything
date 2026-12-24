@@ -57,7 +57,8 @@ def main():
             if sel.sum() < 2:
                 continue
             tag = os.path.splitext(os.path.basename(path))[0] + "_"
-            clips = track_clips(ts[sel], ids, P[sel], cfg, layout, tag=tag)
+            racket = data["racket"][sel] if "racket" in data else None   # data.hand_on_racket
+            clips = track_clips(ts[sel], ids, P[sel], cfg, layout, tag=tag, racket=racket)
 
             # step 2: the fit, then the cache (one array per clip, its name the key)
             start = time.time()

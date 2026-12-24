@@ -95,7 +95,8 @@ class PositionsWindowDataset(Dataset):
                 continue
             tag = os.path.splitext(os.path.basename(path))[0] + "_"
             fitted = load_cache(path, split_mode, cfg) if cfg.get("spine_target") == "ik_fit" else None
-            for clip in track_clips(ts[sel], ids, P[sel], cfg, layout, tag=tag):   # applies data.frame_stride
+            racket = d["racket"][sel] if "racket" in d else None   # data.hand_on_racket
+            for clip in track_clips(ts[sel], ids, P[sel], cfg, layout, tag=tag, racket=racket):   # applies data.frame_stride
                 if len(clip["positions"]) < window:
                     continue
                 if fitted is not None:   # data.spine_target = "ik_fit": the targets fitted offline (train/fit_targets.py)

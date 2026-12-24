@@ -211,6 +211,30 @@ SPEED_WINDOW_MS = 500   # the speed's past window
 WEIGHT_RATE = 2.0       # a weight's largest change per second
 ARM_DOWN_DEG = 25.0     # the arm's angle from the body up to which the hand is idle
 ARM_RAISED_DEG = 40.0   # ... from which it is grouped (the walk pose)
+# data.hand_on_racket (needs data.fingers and the tracks' racket points: preprocess/malt_to_positions.py's "racket";
+# datalab-skeleton's gbl.config["P2R_HAND_ON_RACKET"], its processes/p_pose2rot_pre/grip.py and src/pose2rot/racket.py,
+# FINGERS.md run 2): first, on the tracked joints (track_clips, before the spine and the reshaping), frame by frame over
+# the track as live (hand_on_racket). Per hand: whether it holds the racket (its grip point, the middle of its two
+# points, within RACKET_NEAR of the handle takes it, past RACKET_NEAR_OUT lets go; the racket's rotation the Kabsch fit
+# of RACKET_TEMPLATE on its 7 points); frames whose points are a glitch (not rigid: fit rms > RACKET_RIGID; or the held
+# racket jumped off the hand: nearest grip distance grown by > RACKET_LEAVE) or missing keep the last decision and turn,
+# at most RACKET_MAX_REJECT in a row (then the points are taken again; missing ones let go); the grip weight towards 1
+# holding, 0 not, at GRIP_RATE per second (a track's first frame, or after GRIP_GAP_MS, at its target); the turn: the
+# smallest rotation putting the grip pose's fist axis (HAND_POSES' "fist_axis", the hand bone's frame) on the handle,
+# no cap, on the hand's rotation from its two points (as finger_points), recomputed on the accepted frames it holds,
+# else the last (in the hand's frame), applied with the weight to the hand's two points about the wrist. The fingers'
+# pose then blended towards HAND_POSES' "grip" by the weight (finger_points). As datalab-skeleton, the same numbers.
+RACKET_TEMPLATE = np.array([[0, 0, 0], [0, 0, 0.2211], [0, 0, 0.704], [0.0539, 0, 0.3468], [0.1322, 0, 0.5295],
+                            [-0.0539, 0, 0.3468], [-0.1322, 0, 0.5295]])   # 200-206 in the racket's frame, handle along +z
+RACKET_HANDLE = 0.25      # m from the butt: the part of the racket a hand can hold
+RACKET_NEAR = 0.12        # m: grip point to handle distance under which a hand takes the racket
+RACKET_NEAR_OUT = 0.20    # m: ... over which a hand holding it lets go
+RACKET_RIGID = 0.003      # m: rms of the template fit over which the 7 points are a glitch
+RACKET_LEAVE = 0.15       # m: grip distance growth over the last accepted frame's that is a glitch
+RACKET_MAX_REJECT = 10    # frames rejected in a row after which the points are taken anyway
+WRIST_TO_GRIP = 0.065     # m along the handle, grip point - wrist (hand points missing)
+GRIP_RATE = 12.0          # a grip weight's largest change per second
+GRIP_GAP_MS = 500         # a track's frames further apart: the state starts over
 # data.reshape_shoulders (with data.reshape; datalab-skeleton's gbl.config["P2R_RESHAPE_SHOULDERS"]): the shoulders (and
 # the arms below them) moved further by torso lean. The tracker's neck point is locked to the shoulders, so the tracking
 # never shows them dropping and rolling forward on bends as a body does: the change of each arm joint around the json
@@ -947,6 +971,14 @@ def _aligned(quats, reference):
     return quats * np.sign(np.sum(quats * reference, axis=-1, keepdims=True))
 
 
+def _towards_at(current, target, elapsed, rate):
+    """current moved towards target by rate * elapsed (s) at most; target itself without a current."""
+    if current is None:
+        return target
+    step = rate * elapsed
+    return current + float(np.clip(target - current, -step, step))
+
+
 def _towards(current, target, elapsed):
     """current moved towards target by WEIGHT_RATE * elapsed (s) at most; target itself without a current."""
     if current is None:
@@ -991,10 +1023,128 @@ def _hand_weights(ts, point, ok, walk_speed, run_speed):
     return grouped, fist
 
 
-def finger_points(ts, points, layout, up_axis, poses_path=HAND_POSES):
+class _RacketGate:
+    """data.hand_on_racket: one track's glitch rejection (datalab-skeleton's racket.GlitchGate)."""
+
+    def __init__(self):
+        self.accepted_grip_dist = np.inf   # nearest grip point to handle distance, last accepted frame
+        self.frames_rejected = 0           # frames rejected (or without racket points) in a row
+
+    def accept(self, rms, grip_dist, first):
+        nearest_grip = min(grip_dist.values()) if grip_dist else np.inf
+        jumped_off_hand = (bool(grip_dist) and self.accepted_grip_dist < RACKET_NEAR_OUT
+                           and nearest_grip - self.accepted_grip_dist > RACKET_LEAVE)
+        glitch = rms > RACKET_RIGID or jumped_off_hand
+        if first or not glitch or self.frames_rejected >= RACKET_MAX_REJECT:
+            self.frames_rejected, self.accepted_grip_dist = 0, nearest_grip
+            return True
+        self.frames_rejected += 1
+        return False
+
+
+def _racket_swing(a, b):
+    """Smallest rotation [3,3] taking the unit direction a to b (datalab-skeleton's racket.swing: opposite, a half turn)."""
+    v, c = np.cross(a, b), float(a @ b)
+    if c < -0.999999:
+        n = np.cross(a, [1.0, 0.0, 0.0] if abs(a[0]) < 0.9 else [0.0, 1.0, 0.0])
+        n /= np.linalg.norm(n)
+        return 2 * np.outer(n, n) - np.eye(3)
+    K = np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
+    return np.eye(3) + K + K @ K / (1.0 + c)
+
+
+def _grip_distances(joints, butt, handle):
+    """{hand: grip point to handle distance} (joints {json id: [3]}, the file's axes, NaN = missing): the middle of the
+    hand's two points, else its wrist moved along the handle by WRIST_TO_GRIP (datalab-skeleton's racket.grips)."""
+    out = {}
+    for hand, points in HAND_POINTS.items():
+        if all(np.isfinite(joints[jid]).all() for jid in points):
+            grip, shift = np.mean([joints[jid] for jid in points], axis=0), 0.0
+        elif np.isfinite(joints[hand]).all():
+            grip, shift = joints[hand], WRIST_TO_GRIP
+        else:
+            continue
+        butt_to_grip = grip - butt
+        along = float(butt_to_grip @ handle)
+        off_axis = np.linalg.norm(butt_to_grip - along * handle)
+        out[hand] = float(np.hypot(off_axis, along - np.clip(along, 0.0, RACKET_HANDLE)))
+    return out
+
+
+def hand_on_racket(ts, points, racket, layout, up_axis, poses_path=HAND_POSES):
+    """data.hand_on_racket: one track's ts [N] (ms, sorted), {json id: [N,3]} (the hands and their points: 7, 4, 25-28;
+    the file's axes, up_axis) and racket [N,7,3] (200-206, the same axes; NaN = missing) -> ({hand point id: [N,3]} the
+    hands' points turned onto the racket, the same axes; {hand: [N]} the grip weights), frame by frame as live."""
+    with open(poses_path) as f:
+        poses = json.load(f)
+    if "fist_axis" not in poses or "grip" not in poses["poses"]:
+        raise RuntimeError(f"data.hand_on_racket needs the racket's grip in {poses_path} (datalab-skeleton's tools/grip_to_hand_poses.py)")
+    rest = _layout_rest(layout)
+    unit = lambda v: v / np.linalg.norm(v, axis=-1, keepdims=True)
+    with_normal = lambda v: np.concatenate([v, np.cross(v[..., 0, :], v[..., 1, :])[..., None, :]], -2)
+    rest_points = {hand: unit(with_normal(np.array([rest[jid] - rest[hand] for jid in ids]))) for hand, ids in HAND_POINTS.items()}
+    rest_hand = {hand: _quat_matrices(poses["rest_global"][bone]) for hand, bone in HAND_BONES.items()}
+    fist = {hand: np.array(poses["fist_axis"][bone], dtype=np.float64) for hand, bone in HAND_BONES.items()}
+    template = RACKET_TEMPLATE - RACKET_TEMPLATE.mean(0)
+    joints = {jid: np.array(points[jid], dtype=np.float64) for jid in ("7", "4", *HAND_POINTS["7"], *HAND_POINTS["4"])}
+    y_up = {jid: _to_y_up(p, up_axis) for jid, p in joints.items()}
+    racket = np.asarray(racket, dtype=np.float64)
+    grip = {hand: np.zeros(len(ts)) for hand in HAND_POINTS}
+
+    last = None
+    for i in range(len(ts)):
+        # step 0: a track's first frame, or a gap: start over
+        timestamp = int(ts[i])
+        if last is None or timestamp - last > GRIP_GAP_MS:
+            holding, gate, first, weight, turn = set(), _RacketGate(), True, {}, {}
+            last = timestamp
+        elapsed, last = max(timestamp - last, 0) / 1000.0, timestamp
+
+        # step 1: the holding hands (the racket's points, or the last decision)
+        handle, accepted = None, False
+        if not np.isfinite(racket[i]).all():
+            gate.frames_rejected += 1
+            if gate.frames_rejected > RACKET_MAX_REJECT:   # gone, not a dropout: let go
+                holding = set()
+        else:
+            centred = racket[i] - racket[i].mean(0)
+            rotation = _kabsch_batch(template, centred[None])[0]
+            rms = float(np.sqrt(((template @ rotation.T - centred) ** 2).sum(1).mean()))
+            grip_dist = _grip_distances({jid: p[i] for jid, p in joints.items()}, racket[i][0], rotation[:, 2])
+            accepted = gate.accept(rms, grip_dist, first)
+            if accepted:
+                holding = {hand for hand, dist in grip_dist.items()
+                           if dist < RACKET_NEAR or (hand in holding and dist < RACKET_NEAR_OUT)}
+                first = False
+            handle = _to_y_up(rotation[:, 2], up_axis)
+
+        # step 2: per hand, its weight (at GRIP_RATE at most) and its turn (new while holding, else the last), y-up
+        for hand, ids in HAND_POINTS.items():
+            holds = hand in holding
+            weight[hand] = _towards_at(weight.get(hand), 1.0 if holds else 0.0, elapsed, GRIP_RATE)
+            grip[hand][i] = weight[hand]
+            if not all(np.isfinite(y_up[jid][i]).all() for jid in (hand, *ids)):
+                continue
+            tracked = unit(with_normal(np.array([y_up[jid][i] - y_up[hand][i] for jid in ids])))
+            hand_rotation = _kabsch_batch(rest_points[hand], tracked[None])[0] @ rest_hand[hand]
+            if holds and accepted:
+                axis = hand_rotation @ fist[hand]
+                turn[hand] = hand_rotation.T @ _racket_swing(axis / np.linalg.norm(axis), handle) @ hand_rotation
+            if weight[hand] <= 0.0 or hand not in turn:
+                continue
+
+            # step 3: the weighted turn on the hand's two points, about the wrist
+            world = hand_rotation @ _turn_power(turn[hand][None], weight[hand])[0] @ hand_rotation.T
+            for jid in ids:
+                y_up[jid][i] = y_up[hand][i] + world @ (y_up[jid][i] - y_up[hand][i])
+    return {jid: _from_y_up(y_up[jid], up_axis) for hand in HAND_POINTS for jid in HAND_POINTS[hand]}, grip
+
+
+def finger_points(ts, points, layout, up_axis, poses_path=HAND_POSES, grip=None):
     """data.fingers: one track's ts [N] (ms, sorted) and {json id: [N,3]} (the file's axes, up_axis; FINGER_SOURCES
     needed: the reshaped input with data.reshape) -> {finger id: [N,3]} (the same axes), NaN where a source is missing.
-    layout: get_layout's with the fingers (the hand points' rest directions, the rig's finger offsets and json neck)."""
+    layout: get_layout's with the fingers (the hand points' rest directions, the rig's finger offsets and json neck).
+    grip: data.hand_on_racket's {hand: [N]} grip weights (hand_on_racket): the pose blended towards the racket's grip."""
     with open(poses_path) as f:
         poses = json.load(f)
     point = {jid: _to_y_up(np.asarray(points[jid], dtype=np.float64), up_axis) for jid in FINGER_SOURCES}
@@ -1020,7 +1170,11 @@ def finger_points(ts, points, layout, up_axis, poses_path=HAND_POSES):
     # by forward kinematics from the wrist, each bone turned from the rest pose by rest_global[parent] local rest_global^T
     for hand, (_, fingers) in FINGER_JOINTS.items():
         blend = _slerp(idle[None], walk[None], grouped[hand][ok][:, None, None])
-        local = dict(zip(FINGER_ROTATIONS, np.moveaxis(_quat_matrices(_slerp(blend, _aligned(run[None], blend), fist)), 1, 0)))
+        blend = _slerp(blend, _aligned(run[None], blend), fist)
+        if grip is not None:   # towards the racket's grip; 0: exactly the pose above
+            share = grip[hand][ok][:, None, None]
+            blend = np.where(share > 0.0, _slerp(blend, _aligned(quats("grip")[None], blend), share), blend)
+        local = dict(zip(FINGER_ROTATIONS, np.moveaxis(_quat_matrices(blend), 1, 0)))
         rest_points = np.array([rest[jid] - rest[hand] for jid in HAND_POINTS[hand]])
         tracked = np.stack([point[jid][ok] - point[hand][ok] for jid in HAND_POINTS[hand]], 1)
         with_normal = lambda v: np.concatenate([v, np.cross(v[..., 0, :], v[..., 1, :])[..., None, :]], -2)
@@ -1067,10 +1221,11 @@ def load_positions_json(cfg, rig=None):
     return track_clips(ts, ids, P, cfg, layout)
 
 
-def track_clips(ts, ids, P, cfg, layout, tag=""):
+def track_clips(ts, ids, P, cfg, layout, tag="", racket=None):
     """One track as arrays -> clips (see load_positions_json). ts [N] ms (sorted), ids [K] json
     joint ids, P [N,K,3] positions in the file's axes (NaN = joint missing from that frame).
-    tag: inserted in the clip names (e.g. the track id when several tracks are loaded)."""
+    tag: inserted in the clip names (e.g. the track id when several tracks are loaded).
+    racket: [N,7,3] the racket's points (the npz's "racket", the file's axes), for data.hand_on_racket."""
     ids = [str(i) for i in ids]
     P = np.asarray(P, dtype=np.float64)
     col = {jid: k for k, jid in enumerate(ids)}
@@ -1089,6 +1244,19 @@ def track_clips(ts, ids, P, cfg, layout, tag=""):
             derived.add(jid)
     if derived:
         logger.info(f"[json] joints built from others where missing: {sorted(derived)}")
+
+    # data.hand_on_racket: first, the hands holding the racket turned onto it, their grip weights for the fingers
+    grip = None
+    if cfg.get("hand_on_racket"):
+        if not set(FINGER_IDS) <= {jid for jid, *_ in layout}:
+            raise RuntimeError("data.hand_on_racket needs data.fingers (the fingers grip the racket)")
+        if racket is None:
+            raise RuntimeError("data.hand_on_racket needs the tracks' racket points (re-extract with preprocess/malt_to_positions.py)")
+        turned, grip = hand_on_racket(ts, {jid: P[:, col[jid]] for jid in ("7", "4", *HAND_POINTS["7"], *HAND_POINTS["4"])},
+                                      racket, layout, cfg.get("up_axis", "z"))
+        for jid, points in turned.items():
+            P[:, col[jid]] = points
+        logger.info(f"[json] hands on the racket: held on {int(sum((g > 0).sum() for g in grip.values()))} hand frames")
 
     # spine joints (SPINE_IDS): the straight input in P; with data.spine_target = "curved" the curved
     # ones in T, the loss's target (the input elsewhere; the straight ones where the hips are missing)
@@ -1175,7 +1343,7 @@ def track_clips(ts, ids, P, cfg, layout, tag=""):
     if set(FINGER_IDS) <= layout_ids:
         if not all(jid in col for jid in FINGER_SOURCES):
             raise RuntimeError(f"data.fingers needs {list(FINGER_SOURCES)}")
-        fingers = finger_points(ts, {jid: P[:, col[jid]] for jid in FINGER_SOURCES}, layout, cfg.get("up_axis", "z"))
+        fingers = finger_points(ts, {jid: P[:, col[jid]] for jid in FINGER_SOURCES}, layout, cfg.get("up_axis", "z"), grip=grip)
         for jid in FINGER_IDS:
             if jid not in col:
                 col[jid] = len(ids)

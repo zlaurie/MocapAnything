@@ -67,7 +67,7 @@ DATA_KEYS = ("layout", "joint_ids", "up_axis", "min_frames", "frame_stride", "dr
 
 # the data settings added later: in the hash only when on (the earlier caches stay valid)
 OPTIONAL_KEYS = ("reshape_head", "reshape_face_turn", "reshape_shoulders", "ik_fit_free_hips", "ik_fit_fix_neck", "ik_fit_spine2_neck", "neck_bones",
-                 "fingers")
+                 "fingers", "hand_on_racket")
 
 
 def fit_options(cfg):
